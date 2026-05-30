@@ -13,35 +13,32 @@ ACCENT_PRESSED  = "#0B7672"
 ACCENT_SUBTLE   = "rgba(18, 203, 196, 46)"   # ~18% alpha
 ACCENT_DASH     = "rgba(18, 203, 196, 130)"  # ~50% alpha for dashed outlines
 
-TEXT_ON_ACCENT  = "#06262A"   # dark teal — high contrast on bright accent
+TEXT_ON_ACCENT  = "#000000"   # pure black on the bright teal accent
 
-# ---- Dark surfaces (custom, not Tailwind slate) --------------------
-WINDOW_BG        = "#0A0E14"
-CANVAS_BG        = "#0A0E14"
-PANEL_BG         = "#10151C"
-HEADER_BG        = "#161D26"
-CONTROL_BG       = "#1F2832"
-CONTROL_BG_HOVER = "#2A3540"
-ITEM_BG_HOVER    = "#1A222E"
+# ---- Dark surfaces (pure grayscale, no blue tint) ------------------
+WINDOW_BG        = "#0F0F0F"
+CANVAS_BG        = "#000000"   # video area is pure black on Screen A
+PANEL_BG         = "#171717"
+HEADER_BG        = "#1E1E1E"
+CONTROL_BG       = "#2A2A2A"
+CONTROL_BG_HOVER = "#383838"
+ITEM_BG_HOVER    = "#262626"
 
 # ---- Borders / dividers --------------------------------------------
-BORDER         = "#2C3742"
-BORDER_SUBTLE  = "#1F2832"
+BORDER         = "#3A3A3A"
+BORDER_SUBTLE  = "#2A2A2A"
 
 # ---- Text ----------------------------------------------------------
-TEXT_PRIMARY   = "#E8EEF5"
-TEXT_SECONDARY = "#9CA9B8"
-TEXT_MUTED     = "#67768A"
+TEXT_PRIMARY   = "#EAEAEA"
+TEXT_SECONDARY = "#A8A8A8"
+TEXT_MUTED     = "#777777"
 
 # ---- Status dots ---------------------------------------------------
 STATUS_OK  = "#3FCB7A"
 STATUS_BAD = "#FF5A5F"
 
-# ---- Mock preview (when no camera) ---------------------------------
-MOCK_GRAD_START   = CONTROL_BG
-MOCK_GRAD_END     = PANEL_BG
-MOCK_CROSSHAIR    = (255, 255, 255, 40)
-MOCK_LABEL_RGBA   = (160, 169, 184, 140)
+# ---- "No camera" placeholder text ----------------------------------
+MOCK_LABEL_RGBA   = (170, 170, 170, 140)
 
 # ---- Video canvas overlays -----------------------------------------
 CANVAS_DIM_ALPHA   = 128                       # 50% black dim in editor
@@ -53,6 +50,12 @@ VIDEO_BORDER_RGBA  = (255, 255, 255, 100)
 ELEMENT_EDIT_BG    = "rgba(0,0,0,110)"
 ELEMENT_EDIT_DASH  = ACCENT_DASH
 ELEMENT_SHADOW_RGBA = (0, 0, 0, 200)
+
+# ---- OSD element (Screen B overlay mode) ---------------------------
+# Drop shadow on each label gives the contrast over arbitrary video without
+# any visible frame occluding the feed.
+ELEMENT_OVERLAY_SHADOW_BLUR  = 10
+ELEMENT_OVERLAY_SHADOW_ALPHA = 255
 
 
 # ===== App-level theme application ==================================
@@ -83,29 +86,34 @@ def apply_theme(app) -> None:
 # ===== Stylesheet helpers ===========================================
 def global_qss() -> str:
     """Applied to QApplication. Picks up things like dialogs that don't have
-    their own widget-level stylesheet."""
+    their own widget-level stylesheet.
+
+    Note: QSpinBox / QDoubleSpinBox buttons are deliberately NOT styled.
+    Styling ::up-button / ::down-button replaces the default sub-control
+    rendering, which hides the up/down triangles entirely. Letting Fusion
+    paint them, on top of our dark QPalette, produces visible arrows that
+    contrast with the field.
+    """
     return (
         f"QToolTip {{ background:{PANEL_BG}; color:{TEXT_PRIMARY};"
         f" border:1px solid {BORDER}; padding:4px 6px; }}"
-        f"QLineEdit, QSpinBox, QDoubleSpinBox {{ background:{CONTROL_BG};"
+        f"QLineEdit {{ background:{CONTROL_BG};"
         f" color:{TEXT_PRIMARY}; border:1px solid {BORDER}; border-radius:3px;"
         f" padding:3px 6px; }}"
-        f"QSpinBox::up-button, QSpinBox::down-button,"
-        f" QDoubleSpinBox::up-button, QDoubleSpinBox::down-button"
-        f" {{ background:{CONTROL_BG_HOVER}; border:none; width:14px; }}"
     )
 
 
 def main_window_qss() -> str:
     return (
         f"QMainWindow {{ background:{WINDOW_BG}; }}"
-        f"QSplitter::handle {{ background:{HEADER_BG}; width:3px; }}"
+        f"QSplitter::handle {{ background:{PANEL_BG}; width:3px; }}"
     )
 
 
 def status_bar_qss() -> str:
+    # Same flat surface as the OSD-elements panel for a unified chrome look.
     return (
-        f"QWidget#statusBar {{ background:{HEADER_BG}; }}"
+        f"QWidget#statusBar {{ background:{PANEL_BG}; }}"
         f" QLabel {{ color:{TEXT_PRIMARY}; font-size:12px; }}"
     )
 
@@ -172,7 +180,7 @@ def palette_widget_qss() -> str:
 
 
 def palette_header_qss() -> str:
-    return f"background:{HEADER_BG};"
+    return f"background:{PANEL_BG};"
 
 
 def palette_list_qss() -> str:
@@ -199,4 +207,5 @@ def element_editor_frame_qss() -> str:
 
 
 def element_overlay_frame_qss() -> str:
-    return "OsdElementWidget { background: transparent; }"
+    # Frame stays transparent + borderless so it never occludes the video.
+    return "OsdElementWidget { background: transparent; border: none; }"

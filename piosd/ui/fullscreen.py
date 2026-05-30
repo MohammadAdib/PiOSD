@@ -33,10 +33,7 @@ class FullscreenOverlay(QWidget):
         self._widgets: Dict[str, OsdElementWidget] = {}
 
         for pl in self.placed:
-            et = self.ctx.registry.get(pl.type_id)
-            if et is None:
-                continue
-            w = OsdElementWidget(pl, et, self.ctx.telemetry, self, draggable=False)
+            w = OsdElementWidget(pl, self.ctx.telemetry, self, draggable=False)
             self._widgets[pl.instance_id] = w
             w.show()
 
@@ -101,16 +98,13 @@ class FullscreenOverlay(QWidget):
         r = self.video_rect()
         cw, ch = self.cell_size()
         for pl in self.placed:
-            et = self.ctx.registry.get(pl.type_id)
-            if et is None:
-                continue
             w = self._widgets.get(pl.instance_id)
             if w is None:
                 continue
             x = int(r.x() + pl.x * cw)
             y = int(r.y() + pl.y * ch)
-            ww = int(et.width * cw)
-            hh = int(et.height * ch)
+            ww = int(pl.width * cw)
+            hh = int(pl.height * ch)
             w.setGeometry(x, y, ww, hh)
 
     # ----- close on ESC or click ------------------------------------

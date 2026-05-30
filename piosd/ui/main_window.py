@@ -5,7 +5,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QMainWindow,
     QMessageBox,
-    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -14,9 +13,7 @@ from ..config import DEFAULT_LAYOUT_NAME, LayoutStore, load_store, save_store
 from . import theme
 from .custom_element_dialog import CustomElementDialog
 from .fullscreen import FullscreenOverlay
-from .palette import Palette
 from .status_bar import StatusBar
-from .style_dialog import StyleDialog
 from .video_canvas import VideoCanvas
 
 
@@ -39,17 +36,10 @@ class ConfiguratorWindow(QMainWindow):
         self.status_bar = StatusBar()
         layout.addWidget(self.status_bar)
 
-        splitter = QSplitter(Qt.Horizontal)
-        splitter.setHandleWidth(3)
-        splitter.setChildrenCollapsible(False)
+        # Canvas fills the full area below the status bar — click an empty
+        # grid cell to open the Add OSD Element dialog.
         self.canvas = VideoCanvas(self.ctx.telemetry, self.ctx.registry)
-        self.palette = Palette(self.ctx.registry)
-        splitter.addWidget(self.canvas)
-        splitter.addWidget(self.palette)
-        splitter.setStretchFactor(0, 4)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([960, 320])
-        layout.addWidget(splitter, 1)
+        layout.addWidget(self.canvas, 1)
 
         self.store: LayoutStore = LayoutStore()
 
@@ -58,11 +48,10 @@ class ConfiguratorWindow(QMainWindow):
         self.ctx.camera.frame_ready.connect(self.canvas.set_frame)
         self.ctx.mavlink.status_changed.connect(self.status_bar.set_fc)
 
-        # Canvas + palette signals.
+        # Canvas signals.
         self.canvas.elementsChanged.connect(self._save)
-        self.canvas.styleEditRequested.connect(self._edit_style)
-        self.palette.addCustomRequested.connect(self._add_custom)
-        self.palette.removeTypeRequested.connect(self._remove_custom)
+        self.canvas.editRequested.connect(self._on_edit_requested)
+        self.canvas.cellClicked.connect(self._on_cell_clicked)
 
         # Status-bar actions.
         self.status_bar.launch_btn.clicked.connect(self._open_fullscreen)
@@ -90,10 +79,9 @@ class ConfiguratorWindow(QMainWindow):
             pass
 
     def _load(self) -> None:
+        # Custom types are inlined on each PlacedElement now — no registry
+        # add_existing pass needed. The registry only holds built-in presets.
         self.store = load_store()
-        for t in self.store.custom_types:
-            self.ctx.registry.add_existing(t)
-        self.palette.refresh()
         self._refresh_layout_selector()
         self._render_active_layout()
 
@@ -109,45 +97,36 @@ class ConfiguratorWindow(QMainWindow):
             self.store.names(), self.store.active
         )
 
-    # ----- palette actions ------------------------------------------
-    def _add_custom(self) -> None:
-        dlg = CustomElementDialog(self.ctx.telemetry, self)
+    # ----- click-to-add ---------------------------------------------
+    def _on_cell_clicked(self, gx: int, gy: int) -> None:
+        """User left-clicked the grid at (gx, gy) — open the dialog in Add
+        mode and place the resulting element centred on that cell."""
+        dlg = CustomElementDialog(
+            self.ctx.registry, self.ctx.telemetry, placed=None, parent=self
+        )
         if dlg.exec() != QDialog.Accepted:
             return
-        vals = dlg.values()
-        self.ctx.registry.add_custom(**vals)
-        self.palette.refresh()
+        placed = dlg.result_placed()
+        # Centre the element's footprint on the clicked cell.
+        placed.x = gx - placed.width // 2
+        placed.y = gy - placed.height // 2
+        self.canvas.add_placed(placed)
         self._save()
 
-    def _remove_custom(self, type_id: str) -> None:
-        self.ctx.registry.remove(type_id)
-        # Strip this type from every layout, not just the active one.
-        for name, items in self.store.layouts.items():
-            self.store.layouts[name] = [p for p in items if p.type_id != type_id]
-        self._render_active_layout()
-        self.palette.refresh()
-        self._save()
-
-    # ----- style edit -----------------------------------------------
-    def _edit_style(self, instance_id: str) -> None:
-        placed = self.canvas.find_placed(instance_id)
-        if placed is None:
+    def _on_edit_requested(self, instance_id: str) -> None:
+        """Right-click → Edit… on a placed element — open the dialog in Edit
+        mode and swap the placement in place (position is preserved)."""
+        old = self.canvas.find_placed(instance_id)
+        if old is None:
             return
-        dlg = StyleDialog(placed.style, self)
+        dlg = CustomElementDialog(
+            self.ctx.registry, self.ctx.telemetry, placed=old, parent=self
+        )
         if dlg.exec() != QDialog.Accepted:
             return
-        new_style = dlg.result_style()
-        # Treat full-default style as "no override" so JSON stays clean.
-        if (
-            new_style.color is None
-            and abs(new_style.scale - 1.0) < 1e-6
-            and new_style.alignment == "center"
-        ):
-            placed.style = None
-        else:
-            placed.style = new_style
-        self.canvas.apply_style_changed(instance_id)
-        # apply_style_changed already emits elementsChanged -> _save runs.
+        new_placed = dlg.result_placed()
+        self.canvas.replace_placed(instance_id, new_placed)
+        self._save()
 
     # ----- layout management ----------------------------------------
     def _switch_layout(self, name: str) -> None:

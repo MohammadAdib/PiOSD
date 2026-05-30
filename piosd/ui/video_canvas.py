@@ -3,16 +3,7 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 from PySide6.QtCore import QRect, Qt, Signal
-from PySide6.QtGui import (
-    QBrush,
-    QColor,
-    QDropEvent,
-    QImage,
-    QLinearGradient,
-    QPainter,
-    QPen,
-    QPixmap,
-)
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
 
 from ..osd.registry import ElementRegistry, PlacedElement
@@ -22,26 +13,27 @@ from .osd_widget import OsdElementWidget
 
 GRID_COLS = 40
 GRID_ROWS = 30
-MIME_TYPE = "application/x-piosd-element"
 
 
 class VideoCanvas(QWidget):
     """Editor canvas: live camera (or mock pattern) + 40x30 grid + placed elements."""
 
     elementsChanged = Signal()
-    styleEditRequested = Signal(str)  # instance_id
+    editRequested = Signal(str)             # instance_id — right-click → Edit…
+    cellClicked = Signal(int, int)          # grid x, grid y — left click on empty cell
 
     def __init__(self, telemetry: TelemetryStore, registry: ElementRegistry, parent=None) -> None:
         super().__init__(parent)
         self.telemetry = telemetry
         self.registry = registry
         self.setMinimumSize(640, 360)
-        self.setAcceptDrops(True)
+        self.setMouseTracking(True)            # hover highlight without mouse buttons held
         self.setStyleSheet(f"background:{theme.CANVAS_BG};")
         self._frame_pix: Optional[QPixmap] = None
         self._placed: List[PlacedElement] = []
         self._widgets: Dict[str, OsdElementWidget] = {}
         self._show_grid = True
+        self._hover_cell: Optional[Tuple[int, int]] = None
 
     # ----- geometry --------------------------------------------------
     def video_rect(self) -> QRect:
@@ -107,15 +99,8 @@ class VideoCanvas(QWidget):
             )
             p.drawPixmap(r, scaled)
         else:
-            grad = QLinearGradient(r.topLeft(), r.bottomRight())
-            grad.setColorAt(0.0, QColor(theme.MOCK_GRAD_START))
-            grad.setColorAt(1.0, QColor(theme.MOCK_GRAD_END))
-            p.fillRect(r, QBrush(grad))
-            p.setPen(QPen(QColor(*theme.MOCK_CROSSHAIR), 1))
-            cx = r.center().x()
-            cy = r.center().y()
-            p.drawLine(cx, r.top(), cx, r.bottom())
-            p.drawLine(r.left(), cy, r.right(), cy)
+            # CANVAS_BG already filled the full widget above, so the video
+            # rect is already black — just label it.
             p.setPen(QColor(*theme.MOCK_LABEL_RGBA))
             f = p.font()
             f.setPointSize(13)
@@ -140,28 +125,94 @@ class VideoCanvas(QWidget):
         p.setPen(QPen(QColor(*theme.VIDEO_BORDER_RGBA), 1))
         p.drawRect(r.adjusted(0, 0, -1, -1))
 
+        # Hover cell highlight (light accent fill + crisper outline).
+        if self._hover_cell is not None:
+            gx, gy = self._hover_cell
+            cw, ch = self.cell_size()
+            hx = int(r.x() + gx * cw)
+            hy = int(r.y() + gy * ch)
+            hw = max(1, int(cw))
+            hh = max(1, int(ch))
+            fill = QColor(theme.ACCENT)
+            fill.setAlpha(70)
+            p.fillRect(hx, hy, hw, hh, fill)
+            outline = QColor(theme.ACCENT)
+            outline.setAlpha(220)
+            p.setPen(QPen(outline, 1))
+            p.drawRect(hx, hy, hw - 1, hh - 1)
+
+    # ----- mouse interaction ----------------------------------------
+    def _grid_at(self, px: int, py: int) -> Optional[Tuple[int, int]]:
+        gx, gy = self.pixel_to_grid(px, py)
+        if 0 <= gx < GRID_COLS and 0 <= gy < GRID_ROWS:
+            return gx, gy
+        return None
+
+    def mouseMoveEvent(self, e) -> None:  # noqa: N802
+        cell = self._grid_at(e.position().toPoint().x(), e.position().toPoint().y())
+        if cell != self._hover_cell:
+            self._hover_cell = cell
+            self.update()
+        super().mouseMoveEvent(e)
+
+    def leaveEvent(self, e) -> None:  # noqa: N802
+        if self._hover_cell is not None:
+            self._hover_cell = None
+            self.update()
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e) -> None:  # noqa: N802
+        # Clicks that land on a placed OsdElementWidget go to the child first
+        # (for drag) — this fires only for clicks on the empty grid.
+        if e.button() == Qt.LeftButton:
+            cell = self._grid_at(e.position().toPoint().x(), e.position().toPoint().y())
+            if cell is not None:
+                self.cellClicked.emit(*cell)
+                e.accept()
+                return
+        super().mousePressEvent(e)
+
     # ----- placement -------------------------------------------------
-    def add_element_at_pixel(self, type_id: str, px: int, py: int) -> None:
-        et = self.registry.get(type_id)
-        if et is None:
-            return
-        gx_raw, gy_raw = self.pixel_to_grid(px, py)
-        gx = max(0, min(GRID_COLS - et.width, gx_raw - et.width // 2))
-        gy = max(0, min(GRID_ROWS - et.height, gy_raw - et.height // 2))
-        placed = PlacedElement.new(type_id, gx, gy)
+    def add_placed(self, placed: PlacedElement) -> None:
+        """Place a fully-formed PlacedElement (centred-on logic is the caller's
+        responsibility). Clamps to grid bounds before spawning."""
+        placed.x = max(0, min(GRID_COLS - placed.width, placed.x))
+        placed.y = max(0, min(GRID_ROWS - placed.height, placed.y))
         self._placed.append(placed)
         self._spawn_widget(placed)
         self.elementsChanged.emit()
 
-    def _spawn_widget(self, placed: PlacedElement) -> None:
-        et = self.registry.get(placed.type_id)
-        if et is None:
+    def replace_placed(self, instance_id: str, new_placed: PlacedElement) -> None:
+        """Swap an existing placement with an edited version. Position +
+        instance_id are carried over from the old one; everything else is
+        whatever ``new_placed`` says."""
+        old = self.find_placed(instance_id)
+        if old is None:
             return
-        w = OsdElementWidget(placed, et, self.telemetry, self, draggable=True)
+        new_placed.instance_id = instance_id
+        new_placed.x = old.x
+        new_placed.y = old.y
+        # Re-clamp in case width/height changed.
+        new_placed.x = max(0, min(GRID_COLS - new_placed.width, new_placed.x))
+        new_placed.y = max(0, min(GRID_ROWS - new_placed.height, new_placed.y))
+
+        self._placed = [pl for pl in self._placed if pl.instance_id != instance_id]
+        w = self._widgets.pop(instance_id, None)
+        if w is not None:
+            w.hide()
+            w.setParent(None)
+            w.deleteLater()
+
+        self._placed.append(new_placed)
+        self._spawn_widget(new_placed)
+        self.elementsChanged.emit()
+
+    def _spawn_widget(self, placed: PlacedElement) -> None:
+        w = OsdElementWidget(placed, self.telemetry, self, draggable=True)
         w.removed.connect(lambda iid=placed.instance_id: self._remove_element(iid))
         w.moved.connect(self._on_element_moved)
-        w.styleEdit.connect(
-            lambda iid=placed.instance_id: self.styleEditRequested.emit(iid)
+        w.editRequested.connect(
+            lambda iid=placed.instance_id: self.editRequested.emit(iid)
         )
         self._widgets[placed.instance_id] = w
         self._update_widget_geometry(placed)
@@ -172,13 +223,6 @@ class VideoCanvas(QWidget):
             if pl.instance_id == instance_id:
                 return pl
         return None
-
-    def apply_style_changed(self, instance_id: str) -> None:
-        """Call after mutating a placed element's style externally."""
-        w = self._widgets.get(instance_id)
-        if w is not None:
-            w.apply_style()
-        self.elementsChanged.emit()
 
     def _on_element_moved(self, instance_id: str, gx: int, gy: int) -> None:
         for pl in self._placed:
@@ -192,14 +236,12 @@ class VideoCanvas(QWidget):
         self._placed = [pl for pl in self._placed if pl.instance_id != instance_id]
         w = self._widgets.pop(instance_id, None)
         if w is not None:
+            w.hide()  # avoid flashing as a top-level window during teardown
             w.setParent(None)
             w.deleteLater()
         self.elementsChanged.emit()
 
     def _update_widget_geometry(self, placed: PlacedElement) -> None:
-        et = self.registry.get(placed.type_id)
-        if et is None:
-            return
         w = self._widgets.get(placed.instance_id)
         if w is None:
             return
@@ -207,8 +249,8 @@ class VideoCanvas(QWidget):
         r = self.video_rect()
         x = int(r.x() + placed.x * cw)
         y = int(r.y() + placed.y * ch)
-        ww = int(et.width * cw)
-        hh = int(et.height * ch)
+        ww = int(placed.width * cw)
+        hh = int(placed.height * ch)
         w.setGeometry(x, y, ww, hh)
 
     def resizeEvent(self, e) -> None:  # noqa: N802
@@ -219,12 +261,11 @@ class VideoCanvas(QWidget):
     def set_placed(self, placed: List[PlacedElement]) -> None:
         for iid in list(self._widgets.keys()):
             w = self._widgets.pop(iid)
+            w.hide()  # avoid flashing as a top-level window during teardown
             w.setParent(None)
             w.deleteLater()
         self._placed = []
         for pl in placed:
-            if self.registry.get(pl.type_id) is None:
-                continue
             self._placed.append(pl)
             self._spawn_widget(pl)
         self.elementsChanged.emit()
@@ -236,19 +277,3 @@ class VideoCanvas(QWidget):
         for w in self._widgets.values():
             w.refresh()
 
-    # ----- drag and drop --------------------------------------------
-    def dragEnterEvent(self, e) -> None:  # noqa: N802
-        if e.mimeData().hasFormat(MIME_TYPE):
-            e.acceptProposedAction()
-
-    def dragMoveEvent(self, e) -> None:  # noqa: N802
-        if e.mimeData().hasFormat(MIME_TYPE):
-            e.acceptProposedAction()
-
-    def dropEvent(self, e: QDropEvent) -> None:  # noqa: N802
-        if not e.mimeData().hasFormat(MIME_TYPE):
-            return
-        type_id = bytes(e.mimeData().data(MIME_TYPE)).decode("utf-8", errors="ignore")
-        pos = e.position().toPoint() if hasattr(e, "position") else e.pos()
-        self.add_element_at_pixel(type_id, pos.x(), pos.y())
-        e.acceptProposedAction()

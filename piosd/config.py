@@ -3,21 +3,20 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from .osd.registry import ElementRegistry, ElementStyle, OsdElementType, PlacedElement
+from .osd.registry import BUILT_IN_TYPES, ElementRegistry, OsdElementType, PlacedElement
 
 
 CONFIG_DIR = Path.home() / ".piosd"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 
 DEFAULT_LAYOUT_NAME = "Default"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3   # V3: flat self-contained placements (no type_id/style nesting)
 
 
 @dataclass
 class LayoutStore:
     layouts: Dict[str, List[PlacedElement]] = field(default_factory=dict)
     active: str = DEFAULT_LAYOUT_NAME
-    custom_types: List[OsdElementType] = field(default_factory=list)
 
     def ensure_active(self) -> None:
         if not self.layouts:
@@ -34,46 +33,82 @@ class LayoutStore:
 
 
 # ----- serialisation ------------------------------------------------
+_PLACED_FIELDS = (
+    "instance_id", "name", "field", "fmt", "unit", "width", "height",
+    "color", "scale", "alignment", "x", "y",
+)
+
+
 def _placed_to_dict(p: PlacedElement) -> dict:
-    return {
-        "instance_id": p.instance_id,
-        "type_id": p.type_id,
-        "x": p.x,
-        "y": p.y,
-        "style": asdict(p.style) if p.style is not None else None,
-    }
+    return {k: getattr(p, k) for k in _PLACED_FIELDS}
 
 
-def _placed_from_dict(d: dict) -> PlacedElement:
-    style_data = d.get("style")
-    style: Optional[ElementStyle] = None
-    if isinstance(style_data, dict):
-        try:
-            style = ElementStyle(**{
-                k: style_data[k] for k in ("color", "scale", "alignment") if k in style_data
-            })
-        except Exception:
-            style = None
-    return PlacedElement(
-        instance_id=d["instance_id"],
-        type_id=d["type_id"],
-        x=int(d["x"]),
-        y=int(d["y"]),
-        style=style,
-    )
-
-
-def _custom_type_from_dict(d: dict) -> Optional[OsdElementType]:
+def _placed_from_dict_v3(d: dict) -> Optional[PlacedElement]:
+    """Build a PlacedElement from a V3 entry. Returns None on malformed input."""
     try:
-        return OsdElementType(
-            type_id=d["type_id"],
-            name=d.get("name", "Custom"),
-            field=d.get("field", "altitude"),
-            unit=d.get("unit", ""),
-            fmt=d.get("fmt", "{value}"),
+        return PlacedElement(
+            instance_id=str(d["instance_id"]),
+            name=str(d.get("name", "Custom")),
+            field=str(d.get("field", "altitude")),
+            fmt=str(d.get("fmt", "{value}")),
+            unit=str(d.get("unit", "")),
             width=int(d.get("width", 6)),
             height=int(d.get("height", 4)),
-            custom=True,
+            color=d.get("color"),
+            scale=float(d.get("scale", 1.0)),
+            alignment=str(d.get("alignment", "center")),
+            x=int(d.get("x", 0)),
+            y=int(d.get("y", 0)),
+        )
+    except Exception:
+        return None
+
+
+# ----- legacy (V1 / V2) reading ------------------------------------
+def _legacy_type_lookup(data: dict) -> Dict[str, OsdElementType]:
+    """Build a type_id → OsdElementType lookup from built-ins + V2 custom_types."""
+    out: Dict[str, OsdElementType] = {t.type_id: t for t in BUILT_IN_TYPES}
+    for t_data in data.get("custom_types", []) or []:
+        try:
+            t = OsdElementType(
+                type_id=str(t_data["type_id"]),
+                name=str(t_data.get("name", "Custom")),
+                field=str(t_data.get("field", "altitude")),
+                unit=str(t_data.get("unit", "")),
+                fmt=str(t_data.get("fmt", "{value}")),
+                width=int(t_data.get("width", 6)),
+                height=int(t_data.get("height", 4)),
+            )
+        except Exception:
+            continue
+        out[t.type_id] = t
+    return out
+
+
+def _placed_from_legacy(p_data: dict, types: Dict[str, OsdElementType]) -> Optional[PlacedElement]:
+    """V1/V2 placed entries had type_id + nested style. Resolve into the flat
+    V3 PlacedElement using the type lookup. Drops placements whose type has
+    gone missing."""
+    try:
+        t = types.get(str(p_data.get("type_id")))
+        if t is None:
+            return None
+        style = p_data.get("style") or {}
+        if not isinstance(style, dict):
+            style = {}
+        return PlacedElement(
+            instance_id=str(p_data["instance_id"]),
+            name=t.name,
+            field=t.field,
+            fmt=t.fmt,
+            unit=t.unit,
+            width=t.width,
+            height=t.height,
+            color=style.get("color"),
+            scale=float(style.get("scale", 1.0)),
+            alignment=str(style.get("alignment", "center")),
+            x=int(p_data.get("x", 0)),
+            y=int(p_data.get("y", 0)),
         )
     except Exception:
         return None
@@ -92,31 +127,54 @@ def load_store() -> LayoutStore:
         store.ensure_active()
         return store
 
-    custom_types: List[OsdElementType] = []
-    for t_data in data.get("custom_types", []):
-        t = _custom_type_from_dict(t_data)
-        if t is not None:
-            custom_types.append(t)
-
+    version = int(data.get("version", 1))
     layouts: Dict[str, List[PlacedElement]] = {}
-    if "layouts" in data and isinstance(data["layouts"], dict):
-        for name, items in data["layouts"].items():
+
+    if version >= 3:
+        # Native V3
+        for name, items in (data.get("layouts") or {}).items():
             if not isinstance(items, list):
                 continue
-            layouts[str(name)] = [_placed_from_dict(p) for p in items]
+            parsed = []
+            for d in items:
+                p = _placed_from_dict_v3(d)
+                if p is not None:
+                    parsed.append(p)
+            layouts[str(name)] = parsed
         active = str(data.get("active") or next(iter(layouts), DEFAULT_LAYOUT_NAME))
     else:
-        # V1 migration: flat "placed" list becomes the Default layout.
-        placed_data = data.get("placed", [])
-        layouts[DEFAULT_LAYOUT_NAME] = [_placed_from_dict(p) for p in placed_data]
-        active = DEFAULT_LAYOUT_NAME
+        # V1 / V2 → V3 migration via type_id lookup.
+        types = _legacy_type_lookup(data)
+        if "layouts" in data and isinstance(data["layouts"], dict):
+            for name, items in data["layouts"].items():
+                if not isinstance(items, list):
+                    continue
+                parsed = []
+                for d in items:
+                    p = _placed_from_legacy(d, types)
+                    if p is not None:
+                        parsed.append(p)
+                layouts[str(name)] = parsed
+            active = str(data.get("active") or next(iter(layouts), DEFAULT_LAYOUT_NAME))
+        else:
+            # V1: flat "placed" list at the root → single Default layout.
+            parsed = []
+            for d in data.get("placed", []) or []:
+                p = _placed_from_legacy(d, types)
+                if p is not None:
+                    parsed.append(p)
+            layouts[DEFAULT_LAYOUT_NAME] = parsed
+            active = DEFAULT_LAYOUT_NAME
 
-    store = LayoutStore(layouts=layouts, active=active, custom_types=custom_types)
+    store = LayoutStore(layouts=layouts, active=active)
     store.ensure_active()
     return store
 
 
 def save_store(store: LayoutStore, registry: ElementRegistry) -> None:
+    # ``registry`` is accepted for backward-compat with callers but no longer
+    # needed — custom types are inlined on each placement.
+    del registry
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     data = {
         "version": SCHEMA_VERSION,
@@ -125,21 +183,7 @@ def save_store(store: LayoutStore, registry: ElementRegistry) -> None:
             name: [_placed_to_dict(p) for p in items]
             for name, items in store.layouts.items()
         },
-        "custom_types": [asdict(t) for t in registry.all() if t.custom],
     }
     tmp = CONFIG_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, indent=2))
     tmp.replace(CONFIG_FILE)
-
-
-# ----- legacy shim --------------------------------------------------
-# Kept so external callers that hardcoded V1 names keep working.
-def load_config():
-    store = load_store()
-    return store.active_placed(), store.custom_types
-
-
-def save_config(placed: List[PlacedElement], registry: ElementRegistry) -> None:
-    store = load_store()
-    store.layouts[store.active] = list(placed)
-    save_store(store, registry)

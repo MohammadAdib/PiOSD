@@ -123,6 +123,16 @@ class MavlinkService(QThread):
         t = msg.get_type()
         if t == "BAD_DATA":
             return
+
+        # Record every scalar field of every message in the raw store so the
+        # dialog's Field combo can bind to anything the FC actually sends.
+        try:
+            raw = msg.to_dict()
+            raw.pop("mavpackettype", None)
+            self._telemetry.update_raw(t, raw)
+        except Exception:
+            pass
+
         if t == "VFR_HUD":
             self._telemetry.update(
                 ground_speed=float(msg.groundspeed),

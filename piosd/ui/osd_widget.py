@@ -1,10 +1,16 @@
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
-from PySide6.QtWidgets import QFrame, QLabel, QMenu, QVBoxLayout
+from PySide6.QtGui import QColor, QFont
+from PySide6.QtWidgets import (
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QLabel,
+    QMenu,
+    QVBoxLayout,
+)
 
-from ..osd.registry import ElementStyle, OsdElementType, PlacedElement
+from ..osd.registry import PlacedElement
 from ..telemetry import TelemetryStore
 from . import theme
 
@@ -16,26 +22,29 @@ DEFAULT_VALUE_PCT = 0.50
 class OsdElementWidget(QFrame):
     """Visual OSD element: small title above a larger value.
 
+    Reads everything from its ``PlacedElement`` — name, field, format,
+    color, scale, alignment — so a single Add/Edit dialog can configure
+    every aspect of it.
+
     In edit mode (``draggable=True``) shows a dashed outline and supports
-    drag-to-move + right-click menu (Style.../Remove). In overlay mode it
-    renders only the title and value, with a soft text shadow for legibility.
+    drag-to-move + right-click menu (Edit…/Remove). In overlay mode it
+    renders just the text with a real Qt drop shadow per label for
+    legibility over video.
     """
 
     moved = Signal(str, int, int)
     removed = Signal()
-    styleEdit = Signal()
+    editRequested = Signal()
 
     def __init__(
         self,
         placed: PlacedElement,
-        element_type: OsdElementType,
         telemetry: TelemetryStore,
         canvas,
         draggable: bool = True,
     ) -> None:
         super().__init__(canvas)
         self.placed = placed
-        self.element_type = element_type
         self.telemetry = telemetry
         self.canvas = canvas
         self.draggable = draggable
@@ -53,33 +62,36 @@ class OsdElementWidget(QFrame):
         v.setContentsMargins(4, 2, 4, 2)
         v.setSpacing(0)
 
-        self.title_label = QLabel(element_type.name)
+        self.title_label = QLabel(placed.name)
         self.value_label = QLabel("--")
         v.addWidget(self.title_label)
         v.addWidget(self.value_label, 1)
+
+        if not draggable:
+            for lbl in (self.title_label, self.value_label):
+                eff = QGraphicsDropShadowEffect(lbl)
+                eff.setBlurRadius(theme.ELEMENT_OVERLAY_SHADOW_BLUR)
+                eff.setOffset(0, 0)
+                eff.setColor(QColor(0, 0, 0, theme.ELEMENT_OVERLAY_SHADOW_ALPHA))
+                lbl.setGraphicsEffect(eff)
 
         self.apply_style()
         self.refresh()
 
     # ----- style + fonts --------------------------------------------
-    def _effective_style(self) -> ElementStyle:
-        return self.placed.style or ElementStyle()
-
     def apply_style(self) -> None:
-        """Recompute label colors, alignment, and fonts from placed.style."""
-        s = self._effective_style()
-
+        """Recompute label colours, alignment, and fonts from ``self.placed``."""
         align_map = {
             "left": Qt.AlignLeft | Qt.AlignVCenter,
             "center": Qt.AlignCenter,
             "right": Qt.AlignRight | Qt.AlignVCenter,
         }
-        align = align_map.get(s.alignment, Qt.AlignCenter)
+        align = align_map.get(self.placed.alignment, Qt.AlignCenter)
+        self.title_label.setText(self.placed.name)
         self.title_label.setAlignment(align)
         self.value_label.setAlignment(align)
 
-        value_color = s.color or "white"
-        # Title is a touch dimmer than the value for visual hierarchy.
+        value_color = self.placed.color or "white"
         title_color = self._dim(value_color, 0.78 if self.draggable else 0.85)
 
         self.title_label.setStyleSheet(
@@ -102,7 +114,7 @@ class OsdElementWidget(QFrame):
 
     def _update_fonts(self) -> None:
         h = max(self.height(), 24)
-        scale = max(0.5, min(2.0, self._effective_style().scale))
+        scale = max(0.5, min(2.0, self.placed.scale))
         title_px = max(8, int(h * DEFAULT_TITLE_PCT * scale))
         value_px = max(11, int(h * DEFAULT_VALUE_PCT * scale))
         tf = QFont()
@@ -117,26 +129,13 @@ class OsdElementWidget(QFrame):
         super().resizeEvent(e)
         self._update_fonts()
 
-    def paintEvent(self, e) -> None:  # noqa: N802
-        super().paintEvent(e)
-        if self.draggable:
-            return
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor(*theme.ELEMENT_SHADOW_RGBA), 3))
-        for off in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            r = self.title_label.geometry().translated(*off)
-            p.drawText(r, self.title_label.alignment(), self.title_label.text())
-            r = self.value_label.geometry().translated(*off)
-            p.drawText(r, self.value_label.alignment(), self.value_label.text())
-
     # ----- data ------------------------------------------------------
     def refresh(self) -> None:
-        val = self.telemetry.get(self.element_type.field, None)
+        val = self.telemetry.get(self.placed.field, None)
         if val is None:
             self.value_label.setText("--")
             return
-        self.value_label.setText(self.element_type.render(val))
+        self.value_label.setText(self.placed.render(val))
 
     # ----- interaction ----------------------------------------------
     def mousePressEvent(self, e) -> None:  # noqa: N802
@@ -155,7 +154,7 @@ class OsdElementWidget(QFrame):
         delta = e.globalPosition().toPoint() - self._press_global
         new_pos = self._press_origin + delta
         gx, gy = self.canvas.snap_position(
-            new_pos.x(), new_pos.y(), self.element_type.width, self.element_type.height
+            new_pos.x(), new_pos.y(), self.placed.width, self.placed.height
         )
         self._pending_grid = (gx, gy)
         snap_px = self.canvas.grid_to_pixel(gx, gy)
@@ -178,11 +177,11 @@ class OsdElementWidget(QFrame):
         if not self.draggable:
             return
         menu = QMenu(self)
-        act_style = menu.addAction("Style…")
+        act_edit = menu.addAction("Edit…")
         menu.addSeparator()
         act_remove = menu.addAction("Remove")
         chosen = menu.exec(e.globalPos())
         if chosen is act_remove:
             self.removed.emit()
-        elif chosen is act_style:
-            self.styleEdit.emit()
+        elif chosen is act_edit:
+            self.editRequested.emit()

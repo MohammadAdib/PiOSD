@@ -1,51 +1,288 @@
+import uuid
+from typing import Optional
+
+from PySide6.QtCore import QRect, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
+    QColorDialog,
     QComboBox,
+    QCompleter,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFormLayout,
+    QFrame,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPushButton,
     QSpinBox,
     QVBoxLayout,
+    QWidget,
 )
 
+from ..osd.registry import ElementRegistry, PlacedElement
 from ..telemetry import TelemetryStore
 from . import theme
 
 
-class CustomElementDialog(QDialog):
-    """Add a text-based custom OSD element bound to a telemetry field.
+# Canvas cells are 16/40 wide × 9/30 tall (40x30 grid over a 16:9 video).
+# Preserve the same per-cell aspect in the preview so the element looks the
+# same shape it'll have on the real canvas.
+_CANVAS_CELL_W = 16.0 / 40.0
+_CANVAS_CELL_H = 9.0 / 30.0
+ELEMENT_BORDER_CELLS = 1   # padding cells around the element on each side
 
-    The element renders a small title above a larger value sized to the chosen
-    grid footprint (40x30 grid). Width/height are in grid cells.
+
+class ElementPreviewPane(QFrame):
+    """Right pane of the Add/Edit dialog. Shows a tight grid around the
+    element — (width+2) × (height+2) cells, so there's a one-cell border
+    of empty grid on every side. The element itself paints with the same
+    rounded-rect dashed-accent backdrop as the editor on Screen A.
     """
 
     def __init__(self, telemetry: TelemetryStore, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Add Custom OSD Element")
-        self.setModal(True)
-        self.setMinimumWidth(380)
+        self.telemetry = telemetry
+        self.setStyleSheet(f"background:{theme.CANVAS_BG};")
+        self.setMinimumSize(420, 240)
 
-        layout = QVBoxLayout(self)
-        info = QLabel(
-            "Create a text element bound to a telemetry field.\n"
-            "Format uses Python str.format with a single {value} placeholder."
+        # The element's two labels live as floating children. They're
+        # positioned manually in _relayout_element each time the preview
+        # rebuilds, so no QLayout is needed.
+        self.title_label = QLabel(self)
+        self.title_label.setAlignment(Qt.AlignCenter)
+        self.title_label.setStyleSheet("color:white; background:transparent;")
+
+        self.value_label = QLabel("--", self)
+        self.value_label.setAlignment(Qt.AlignCenter)
+        self.value_label.setStyleSheet(
+            "color:white; background:transparent; font-weight:800;"
         )
-        info.setStyleSheet(theme.muted_label_qss())
-        info.setWordWrap(True)
-        layout.addWidget(info)
 
-        form = QFormLayout()
+        self._placed: Optional[PlacedElement] = None
+
+    # ----- geometry --------------------------------------------------
+    def _grid_dims(self):
+        """Returns (cols, rows) for the focused grid: element footprint plus
+        a one-cell border on every side."""
+        if self._placed is None:
+            return 8, 6
+        return (
+            self._placed.width + 2 * ELEMENT_BORDER_CELLS,
+            self._placed.height + 2 * ELEMENT_BORDER_CELLS,
+        )
+
+    def _grid_rect(self) -> QRect:
+        """Largest rect inside the widget that matches the focused grid's
+        aspect ratio (cells stay the same shape as canvas cells)."""
+        w = max(1, self.width())
+        h = max(1, self.height())
+        cols, rows = self._grid_dims()
+        target_ar = (cols * _CANVAS_CELL_W) / max(1e-6, rows * _CANVAS_CELL_H)
+        if w / h > target_ar:
+            new_w = int(h * target_ar)
+            return QRect((w - new_w) // 2, 0, new_w, h)
+        new_h = int(w / target_ar)
+        return QRect(0, (h - new_h) // 2, w, new_h)
+
+    def _cell_size(self):
+        r = self._grid_rect()
+        cols, rows = self._grid_dims()
+        return r.width() / cols, r.height() / rows
+
+    def _element_rect(self) -> QRect:
+        """Pixel rect for the element itself, offset by the 1-cell padding."""
+        r = self._grid_rect()
+        cw, ch = self._cell_size()
+        ex = int(r.x() + ELEMENT_BORDER_CELLS * cw)
+        ey = int(r.y() + ELEMENT_BORDER_CELLS * ch)
+        ew = int((self._placed.width if self._placed else 6) * cw)
+        eh = int((self._placed.height if self._placed else 4) * ch)
+        return QRect(ex, ey, ew, eh)
+
+    # ----- public ----------------------------------------------------
+    def set_placed(self, placed: PlacedElement) -> None:
+        self._placed = placed
+        self.title_label.setText(placed.name)
+        self._refresh_value_text()
+        self._relayout_element()
+        self.update()
+
+    def refresh_value(self) -> None:
+        """Re-read the telemetry value without rebuilding fonts/positions."""
+        if self._placed is not None:
+            self._refresh_value_text()
+
+    def _refresh_value_text(self) -> None:
+        if self._placed is None:
+            return
+        val = self.telemetry.get(self._placed.field, None)
+        if val is None:
+            self.value_label.setText("--")
+        else:
+            self.value_label.setText(self._placed.render(val))
+
+    def _relayout_element(self) -> None:
+        if self._placed is None:
+            return
+        er = self._element_rect()
+        # Account for the same 4px / 2px content margins the editor element
+        # uses so the text inset matches.
+        inner = er.adjusted(4, 2, -4, -2)
+        title_h = int(inner.height() * 0.32)
+        value_h = inner.height() - title_h
+        self.title_label.setGeometry(inner.x(), inner.y(), inner.width(), title_h)
+        self.value_label.setGeometry(
+            inner.x(), inner.y() + title_h, inner.width(), value_h
+        )
+
+        align_map = {
+            "left": Qt.AlignLeft | Qt.AlignVCenter,
+            "center": Qt.AlignCenter,
+            "right": Qt.AlignRight | Qt.AlignVCenter,
+        }
+        align = align_map.get(self._placed.alignment, Qt.AlignCenter)
+        self.title_label.setAlignment(align)
+        self.value_label.setAlignment(align)
+
+        value_color = self._placed.color or "white"
+        title_color = value_color
+        self.title_label.setStyleSheet(
+            f"color:{title_color}; background:transparent;"
+        )
+        self.value_label.setStyleSheet(
+            f"color:{value_color}; background:transparent; font-weight:800;"
+        )
+
+        scale = max(0.5, min(2.0, self._placed.scale))
+        eh = er.height()
+        title_px = max(8, int(eh * 0.28 * scale))
+        value_px = max(11, int(eh * 0.50 * scale))
+        tf = QFont()
+        tf.setPixelSize(title_px)
+        vf = QFont()
+        vf.setPixelSize(value_px)
+        vf.setBold(True)
+        self.title_label.setFont(tf)
+        self.value_label.setFont(vf)
+
+    # ----- painting --------------------------------------------------
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor(theme.CANVAS_BG))
+        r = self._grid_rect()
+        cols, rows = self._grid_dims()
+        cw, ch = self._cell_size()
+
+        # Grid (major every 5 cells from canvas anchor — the major lines fall
+        # on the element edges since the padding is 1 cell).
+        for c in range(1, cols):
+            x = int(r.x() + c * cw)
+            rgba = (
+                theme.GRID_MAJOR_RGBA
+                if c == ELEMENT_BORDER_CELLS or c == cols - ELEMENT_BORDER_CELLS
+                else theme.GRID_MINOR_RGBA
+            )
+            p.setPen(QPen(QColor(*rgba), 1))
+            p.drawLine(x, r.top(), x, r.bottom())
+        for ro in range(1, rows):
+            y = int(r.y() + ro * ch)
+            rgba = (
+                theme.GRID_MAJOR_RGBA
+                if ro == ELEMENT_BORDER_CELLS or ro == rows - ELEMENT_BORDER_CELLS
+                else theme.GRID_MINOR_RGBA
+            )
+            p.setPen(QPen(QColor(*rgba), 1))
+            p.drawLine(r.left(), y, r.right(), y)
+
+        # Outer grid border
+        p.setPen(QPen(QColor(*theme.VIDEO_BORDER_RGBA), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(r.adjusted(0, 0, -1, -1))
+
+        # Element backdrop: same look as the editor widget on Screen A —
+        # semi-transparent dark fill + dashed accent border, rounded corners.
+        if self._placed is not None:
+            er = self._element_rect()
+            radius = 3
+            p.setBrush(QColor(0, 0, 0, 110))
+            p.setPen(Qt.NoPen)
+            p.drawRoundedRect(er, radius, radius)
+            dash = QColor(theme.ACCENT)
+            dash.setAlpha(130)
+            dash_pen = QPen(dash, 1)
+            dash_pen.setStyle(Qt.DashLine)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(dash_pen)
+            p.drawRoundedRect(er.adjusted(0, 0, -1, -1), radius, radius)
+
+    def resizeEvent(self, e) -> None:  # noqa: N802
+        super().resizeEvent(e)
+        self._relayout_element()
+
+
+class CustomElementDialog(QDialog):
+    """Add or Edit an OSD element. Same dialog, ``placed=None`` → Add mode,
+    ``placed=existing`` → Edit mode. Title says "Add" or "Edit" accordingly.
+
+    Two panes: form on the left (with every type-like *and* style attribute),
+    grid-backed live preview on the right.
+    """
+
+    def __init__(
+        self,
+        registry: ElementRegistry,
+        telemetry: TelemetryStore,
+        placed: Optional[PlacedElement] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.registry = registry
+        self.telemetry = telemetry
+        self._is_edit = placed is not None
+        self._existing_iid = placed.instance_id if placed else None
+        self.setWindowTitle("Edit OSD Element" if self._is_edit else "Add OSD Element")
+        self.setModal(True)
+        self.resize(860, 520)
+
+        outer = QVBoxLayout(self)
+        body = QHBoxLayout()
+
+        # ----- left: form -------------------------------------------------
+        form_widget = QWidget(self)
+        form = QFormLayout(form_widget)
+
+        # Preset combo only appears in Add mode; in Edit mode the user already
+        # has a concrete element they're modifying.
+        self.preset: Optional[QComboBox] = None
+        if not self._is_edit:
+            self.preset = QComboBox()
+            self.preset.addItem("(blank)", None)
+            for et in registry.all():
+                self.preset.addItem(et.name, et.type_id)
+            form.addRow("Based on:", self.preset)
 
         self.name = QLineEdit("My Element")
 
+        # Field combo: editable + substring-search completer over every
+        # known telemetry field (curated + whatever the FC has emitted).
         self.field = QComboBox()
         self.field.setEditable(True)
-        for f in telemetry.field_names():
-            self.field.addItem(f)
+        self.field.setInsertPolicy(QComboBox.NoInsert)
+        self.field.setMaxVisibleItems(15)
+        field_list = telemetry.field_names()
+        self.field.addItems(field_list)
+        completer = QCompleter(field_list, self.field)
+        completer.setCompletionMode(QCompleter.PopupCompletion)
+        completer.setFilterMode(Qt.MatchContains)
+        completer.setCaseSensitivity(Qt.CaseInsensitive)
+        self.field.setCompleter(completer)
 
         self.fmt = QLineEdit("{value}")
         self.unit = QLineEdit("")
+
         self.width = QSpinBox()
         self.width.setRange(2, 40)
         self.width.setValue(6)
@@ -53,25 +290,192 @@ class CustomElementDialog(QDialog):
         self.height.setRange(2, 30)
         self.height.setValue(4)
 
+        # Style fields
+        self._color: Optional[str] = None
+        color_row = QHBoxLayout()
+        color_row.setContentsMargins(0, 0, 0, 0)
+        self.color_swatch = QLabel()
+        self.color_swatch.setFixedSize(28, 18)
+        self.color_swatch.setStyleSheet(theme.color_swatch_qss("white"))
+        self.color_choose = QPushButton("Choose…")
+        self.color_choose.clicked.connect(self._pick_color)
+        self.color_reset = QPushButton("Reset")
+        self.color_reset.clicked.connect(self._reset_color)
+        color_row.addWidget(self.color_swatch)
+        color_row.addWidget(self.color_choose)
+        color_row.addWidget(self.color_reset)
+        color_row.addStretch(1)
+        color_widget = QWidget()
+        color_widget.setLayout(color_row)
+
+        self.scale = QDoubleSpinBox()
+        self.scale.setRange(0.5, 2.0)
+        self.scale.setSingleStep(0.1)
+        self.scale.setDecimals(2)
+        self.scale.setValue(1.0)
+
+        self.alignment = QComboBox()
+        self.alignment.addItems(["left", "center", "right"])
+        self.alignment.setCurrentText("center")
+
         form.addRow("Title:", self.name)
-        form.addRow("Telemetry field:", self.field)
+        form.addRow("Field:", self.field)
         form.addRow("Format ({value}):", self.fmt)
         form.addRow("Unit (informational):", self.unit)
-        form.addRow("Width (cells, 1-40):", self.width)
-        form.addRow("Height (cells, 1-30):", self.height)
-        layout.addLayout(form)
+        form.addRow("Width (cells):", self.width)
+        form.addRow("Height (cells):", self.height)
+        form.addRow("Color:", color_widget)
+        form.addRow("Font scale:", self.scale)
+        form.addRow("Alignment:", self.alignment)
 
+        body.addWidget(form_widget, 1)
+
+        # ----- right: live preview ---------------------------------------
+        right_widget = QWidget(self)
+        right_layout = QVBoxLayout(right_widget)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(6)
+
+        preview_label = QLabel("Preview")
+        preview_label.setStyleSheet(theme.muted_label_qss())
+        right_layout.addWidget(preview_label)
+
+        self.preview = ElementPreviewPane(telemetry, right_widget)
+        right_layout.addWidget(self.preview, 1)
+
+        body.addWidget(right_widget, 1)
+        outer.addLayout(body, 1)
+
+        # ----- buttons ---------------------------------------------------
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        outer.addWidget(buttons)
 
-    def values(self) -> dict:
-        return {
-            "name": (self.name.text() or "Custom").strip(),
-            "field": (self.field.currentText() or "altitude").strip(),
-            "fmt": self.fmt.text() or "{value}",
-            "unit": self.unit.text().strip(),
-            "width": int(self.width.value()),
-            "height": int(self.height.value()),
-        }
+        # ----- wire form → preview ---------------------------------------
+        if self.preset is not None:
+            self.preset.currentIndexChanged.connect(self._apply_preset)
+        for sig in (
+            self.name.textChanged,
+            self.field.currentTextChanged,
+            self.fmt.textChanged,
+            self.unit.textChanged,
+            self.width.valueChanged,
+            self.height.valueChanged,
+            self.scale.valueChanged,
+            self.alignment.currentTextChanged,
+        ):
+            sig.connect(self._refresh_preview)
+
+        # Initial population.
+        if self._is_edit:
+            self._load_from_placed(placed)
+        elif self.preset is not None and self.preset.count() > 1:
+            # Start with the first built-in preset so the dialog opens with a
+            # meaningful form + preview.
+            self.preset.setCurrentIndex(1)
+        else:
+            self._refresh_preview()
+
+    # ----- color picker ----------------------------------------------
+    def _pick_color(self) -> None:
+        start = QColor(self._color or "white")
+        chosen = QColorDialog.getColor(start, self, "Pick text color")
+        if chosen.isValid():
+            self._color = chosen.name()
+            self.color_swatch.setStyleSheet(theme.color_swatch_qss(self._color))
+            self._refresh_preview()
+
+    def _reset_color(self) -> None:
+        self._color = None
+        self.color_swatch.setStyleSheet(theme.color_swatch_qss("white"))
+        self._refresh_preview()
+
+    # ----- preset application ----------------------------------------
+    def _apply_preset(self, idx: int) -> None:
+        if self.preset is None:
+            return
+        type_id = self.preset.itemData(idx)
+        if type_id is None:
+            self._refresh_preview()
+            return
+        et = self.registry.get(type_id)
+        if et is None:
+            return
+        widgets = (self.name, self.field, self.fmt, self.unit, self.width, self.height)
+        for w in widgets:
+            w.blockSignals(True)
+        try:
+            self.name.setText(et.name)
+            i = self.field.findText(et.field)
+            if i >= 0:
+                self.field.setCurrentIndex(i)
+            else:
+                self.field.setEditText(et.field)
+            self.fmt.setText(et.fmt)
+            self.unit.setText(et.unit)
+            self.width.setValue(et.width)
+            self.height.setValue(et.height)
+        finally:
+            for w in widgets:
+                w.blockSignals(False)
+        self._refresh_preview()
+
+    # ----- edit mode: pre-populate from existing placed --------------
+    def _load_from_placed(self, placed: PlacedElement) -> None:
+        widgets = (
+            self.name, self.field, self.fmt, self.unit,
+            self.width, self.height, self.scale, self.alignment,
+        )
+        for w in widgets:
+            w.blockSignals(True)
+        try:
+            self.name.setText(placed.name)
+            i = self.field.findText(placed.field)
+            if i >= 0:
+                self.field.setCurrentIndex(i)
+            else:
+                self.field.setEditText(placed.field)
+            self.fmt.setText(placed.fmt)
+            self.unit.setText(placed.unit)
+            self.width.setValue(placed.width)
+            self.height.setValue(placed.height)
+            self.scale.setValue(placed.scale)
+            idx = self.alignment.findText(placed.alignment)
+            if idx >= 0:
+                self.alignment.setCurrentIndex(idx)
+        finally:
+            for w in widgets:
+                w.blockSignals(False)
+        self._color = placed.color
+        self.color_swatch.setStyleSheet(theme.color_swatch_qss(self._color or "white"))
+        self._refresh_preview()
+
+    # ----- preview ----------------------------------------------------
+    def _refresh_preview(self) -> None:
+        self.preview.set_placed(self._build_placed("__preview__"))
+
+    def _build_placed(self, instance_id: str) -> PlacedElement:
+        return PlacedElement(
+            instance_id=instance_id,
+            name=(self.name.text() or "Custom").strip(),
+            field=(self.field.currentText() or "altitude").strip(),
+            fmt=self.fmt.text() or "{value}",
+            unit=self.unit.text().strip(),
+            width=int(self.width.value()),
+            height=int(self.height.value()),
+            color=self._color,
+            scale=float(self.scale.value()),
+            alignment=self.alignment.currentText(),
+            x=0,
+            y=0,
+        )
+
+    # ----- result -----------------------------------------------------
+    def result_placed(self) -> PlacedElement:
+        """Build the resulting PlacedElement. In Edit mode the existing
+        instance_id is reused; in Add mode a fresh one is minted. Position
+        is left at 0,0 — the caller fills it in (centered on click for Add,
+        carried over from the old element for Edit)."""
+        iid = self._existing_iid or uuid.uuid4().hex[:10]
+        return self._build_placed(iid)
