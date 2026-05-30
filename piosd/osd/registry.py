@@ -11,7 +11,42 @@ of built-in **presets** the dialog can pre-fill from.
 """
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, List, Optional
+
+
+# ---- Icon resolution ----------------------------------------------
+ICONS_DIR = Path(__file__).resolve().parent.parent / "icons"
+
+BUILTIN_ICON_NAMES: List[str] = [
+    "battery", "lightning", "battery_percent", "altitude",
+    "speedometer", "wind", "compass", "satellite", "airplane",
+    "lock", "signal", "throttle", "roll", "pitch",
+]
+
+BUILTIN_ICON_PREFIX = "builtin:"
+
+
+def resolve_icon_path(icon_id: Optional[str]) -> Optional[Path]:
+    """Translate an element's ``icon`` value into an actual file path.
+
+    Accepts ``"builtin:NAME"`` (resolved against piosd/icons/NAME.png) or any
+    absolute filesystem path. Returns None when the icon is unset or the file
+    no longer exists.
+    """
+    if not icon_id:
+        return None
+    if icon_id.startswith(BUILTIN_ICON_PREFIX):
+        name = icon_id[len(BUILTIN_ICON_PREFIX):]
+        path = ICONS_DIR / f"{name}.png"
+        return path if path.exists() else None
+    path = Path(icon_id)
+    return path if path.exists() else None
+
+
+def builtin_icon_path(name: str) -> Optional[Path]:
+    path = ICONS_DIR / f"{name}.png"
+    return path if path.exists() else None
 
 
 @dataclass
@@ -23,9 +58,10 @@ class OsdElementType:
     name: str
     field: str
     unit: str = ""
-    fmt: str = "{value}"
-    width: int = 6   # grid cells (40 cols total)
-    height: int = 4  # grid cells (30 rows total)
+    fmt: str = "{value:.2f}"
+    width: int = 4   # grid cells (40 cols total)
+    height: int = 3  # grid cells (30 rows total)
+    icon: Optional[str] = None     # "builtin:NAME" or absolute file path
 
 
 @dataclass
@@ -37,13 +73,14 @@ class PlacedElement:
     instance_id: str
     name: str
     field: str
-    fmt: str = "{value}"
+    fmt: str = "{value:.2f}"
     unit: str = ""
-    width: int = 6
-    height: int = 4
+    width: int = 4
+    height: int = 3
     color: Optional[str] = None       # None = default white
     scale: float = 1.0                # 0.5..2.0 multiplier on default font px
     alignment: str = "center"         # "left" | "center" | "right"
+    icon: Optional[str] = None        # "builtin:NAME" or absolute file path
     x: int = 0
     y: int = 0
 
@@ -53,6 +90,9 @@ class PlacedElement:
         return PlacedElement(**kwargs)
 
     def render(self, value: Any) -> str:
+        """Render just the value via the format string. The unit is drawn as a
+        separate, title-sized label next to the value — keep it out of this
+        string so font sizing can differ between value and unit."""
         try:
             return self.fmt.format(value=value)
         except Exception:
@@ -63,20 +103,21 @@ class PlacedElement:
 
 
 BUILT_IN_TYPES: List[OsdElementType] = [
-    OsdElementType("battery_voltage",   "Battery",   "battery_voltage",   "V",   "{value:.1f}V", 6, 4),
-    OsdElementType("battery_current",   "Current",   "battery_current",   "A",   "{value:.1f}A", 6, 4),
-    OsdElementType("battery_remaining", "Battery %", "battery_remaining", "%",   "{value:.0f}%", 6, 4),
-    OsdElementType("altitude",          "Altitude",  "altitude",          "m",   "{value:.1f}m", 6, 4),
-    OsdElementType("ground_speed",      "GSpd",      "ground_speed",      "m/s", "{value:.1f}",  6, 4),
-    OsdElementType("air_speed",         "ASpd",      "air_speed",         "m/s", "{value:.1f}",  6, 4),
-    OsdElementType("heading",           "Heading",   "heading",           "deg", "{value:.0f}",  6, 4),
-    OsdElementType("gps_satellites",    "Sats",      "gps_satellites",    "",    "{value}",      5, 4),
-    OsdElementType("flight_mode",       "Mode",      "flight_mode",       "",    "{value}",      8, 4),
-    OsdElementType("armed",             "Armed",     "armed",             "",    "{value}",      6, 4),
-    OsdElementType("rssi",              "RSSI",      "rssi",              "",    "{value}",      5, 4),
-    OsdElementType("throttle",          "Throttle",  "throttle",          "%",   "{value:.0f}%", 6, 4),
-    OsdElementType("roll",              "Roll",      "roll",              "deg", "{value:.0f}",  6, 4),
-    OsdElementType("pitch",             "Pitch",     "pitch",             "deg", "{value:.0f}",  6, 4),
+    OsdElementType("battery_voltage",   "Battery",   "battery_voltage",   "V",   "{value:.2f}", 4, 3, icon="builtin:battery"),
+    OsdElementType("battery_current",   "Current",   "battery_current",   "A",   "{value:.2f}", 4, 3, icon="builtin:lightning"),
+    OsdElementType("battery_remaining", "Battery %", "battery_remaining", "%",   "{value:.2f}", 4, 3, icon="builtin:battery_percent"),
+    OsdElementType("altitude",          "Altitude",  "altitude",          "m",   "{value:.2f}", 4, 3, icon="builtin:altitude"),
+    OsdElementType("ground_speed",      "GSpd",      "ground_speed",      "m/s", "{value:.2f}", 4, 3, icon="builtin:speedometer"),
+    OsdElementType("air_speed",         "ASpd",      "air_speed",         "m/s", "{value:.2f}", 4, 3, icon="builtin:wind"),
+    OsdElementType("heading",           "Heading",   "heading",           "deg", "{value:.2f}", 4, 3, icon="builtin:compass"),
+    OsdElementType("gps_satellites",    "Sats",      "gps_satellites",    "",    "{value}",     4, 3, icon="builtin:satellite"),
+    # Flight mode strings ("STABILIZE" etc.) need a touch more width.
+    OsdElementType("flight_mode",       "Mode",      "flight_mode",       "",    "{value}",     6, 3, icon="builtin:airplane"),
+    OsdElementType("armed",             "Armed",     "armed",             "",    "{value}",     4, 3, icon="builtin:lock"),
+    OsdElementType("rssi",              "RSSI",      "rssi",              "",    "{value}",     4, 3, icon="builtin:signal"),
+    OsdElementType("throttle",          "Throttle",  "throttle",          "%",   "{value:.2f}", 4, 3, icon="builtin:throttle"),
+    OsdElementType("roll",              "Roll",      "roll",              "deg", "{value:.2f}", 4, 3, icon="builtin:roll"),
+    OsdElementType("pitch",             "Pitch",     "pitch",             "deg", "{value:.2f}", 4, 3, icon="builtin:pitch"),
 ]
 
 

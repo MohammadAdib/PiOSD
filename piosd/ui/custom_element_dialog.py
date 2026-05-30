@@ -1,8 +1,9 @@
 import uuid
+from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QRect, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
@@ -10,6 +11,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -21,9 +23,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..osd.registry import ElementRegistry, PlacedElement
+from ..osd.registry import (
+    BUILTIN_ICON_NAMES,
+    BUILTIN_ICON_PREFIX,
+    ElementRegistry,
+    PlacedElement,
+    builtin_icon_path,
+    resolve_icon_path,
+)
 from ..telemetry import TelemetryStore
 from . import theme
+from .osd_widget import TITLE_PCT_OF_CELL, VALUE_PCT_OF_CELL, _tinted_pixmap
 
 
 # Canvas cells are 16/40 wide × 9/30 tall (40x30 grid over a 16:9 video).
@@ -47,20 +57,24 @@ class ElementPreviewPane(QFrame):
         self.setStyleSheet(f"background:{theme.CANVAS_BG};")
         self.setMinimumSize(420, 240)
 
-        # The element's two labels live as floating children. They're
-        # positioned manually in _relayout_element each time the preview
-        # rebuilds, so no QLayout is needed.
+        # Floating children positioned manually in _relayout_element.
+        self.icon_label = QLabel(self)
+        self.icon_label.setAlignment(Qt.AlignCenter)
+        self.icon_label.setStyleSheet("background:transparent;")
+
         self.title_label = QLabel(self)
         self.title_label.setAlignment(Qt.AlignCenter)
         self.title_label.setStyleSheet("color:white; background:transparent;")
 
         self.value_label = QLabel("--", self)
         self.value_label.setAlignment(Qt.AlignCenter)
-        self.value_label.setStyleSheet(
-            "color:white; background:transparent; font-weight:800;"
-        )
+        self.value_label.setTextFormat(Qt.RichText)
+        self.value_label.setStyleSheet("background:transparent;")
 
         self._placed: Optional[PlacedElement] = None
+        self._raw_icon: Optional[QPixmap] = None
+        self._title_px = 8
+        self._value_px = 11
 
     # ----- geometry --------------------------------------------------
     def _grid_dims(self):
@@ -103,7 +117,16 @@ class ElementPreviewPane(QFrame):
 
     # ----- public ----------------------------------------------------
     def set_placed(self, placed: PlacedElement) -> None:
+        # If only the icon string changed, refresh the cached raw pixmap.
+        prior_icon = self._placed.icon if self._placed is not None else None
         self._placed = placed
+        if placed.icon != prior_icon or self._raw_icon is None:
+            self._raw_icon = None
+            ip = resolve_icon_path(placed.icon)
+            if ip is not None:
+                pm = QPixmap(str(ip))
+                if not pm.isNull():
+                    self._raw_icon = pm
         self.title_label.setText(placed.name)
         self._refresh_value_text()
         self._relayout_element()
@@ -118,24 +141,38 @@ class ElementPreviewPane(QFrame):
         if self._placed is None:
             return
         val = self.telemetry.get(self._placed.field, None)
-        if val is None:
-            self.value_label.setText("--")
-        else:
-            self.value_label.setText(self._placed.render(val))
+        value_str = "--" if val is None else self._placed.render(val)
+        self.value_label.setText(self._build_value_html(value_str))
+
+    def _build_value_html(self, value_str: str) -> str:
+        if self._placed is None:
+            return value_str
+        value_color = self._placed.color or "white"
+        unit = (self._placed.unit or "").strip()
+        unit_html = ""
+        if unit:
+            # Thin space (U+2009) between value and unit for a tighter gap.
+            unit_html = (
+                f' <span style="font-size:{self._title_px}px;'
+                f'color:{value_color};font-weight:400;">{unit}</span>'
+            )
+        return (
+            f'<span style="font-size:{self._value_px}px;'
+            f'color:{value_color};font-weight:800;">{value_str}</span>'
+            + unit_html
+        )
 
     def _relayout_element(self) -> None:
         if self._placed is None:
             return
+        from PySide6.QtGui import QFontMetrics
+
         er = self._element_rect()
-        # Account for the same 4px / 2px content margins the editor element
-        # uses so the text inset matches.
+        # Same 4px / 2px content margins the editor element uses.
         inner = er.adjusted(4, 2, -4, -2)
-        title_h = int(inner.height() * 0.32)
-        value_h = inner.height() - title_h
-        self.title_label.setGeometry(inner.x(), inner.y(), inner.width(), title_h)
-        self.value_label.setGeometry(
-            inner.x(), inner.y() + title_h, inner.width(), value_h
-        )
+
+        show_title = bool(self._placed.name.strip())
+        self.title_label.setVisible(show_title)
 
         align_map = {
             "left": Qt.AlignLeft | Qt.AlignVCenter,
@@ -147,25 +184,76 @@ class ElementPreviewPane(QFrame):
         self.value_label.setAlignment(align)
 
         value_color = self._placed.color or "white"
-        title_color = value_color
         self.title_label.setStyleSheet(
-            f"color:{title_color}; background:transparent;"
+            f"color:{value_color}; background:transparent;"
         )
-        self.value_label.setStyleSheet(
-            f"color:{value_color}; background:transparent; font-weight:800;"
-        )
+        self.value_label.setStyleSheet("background:transparent;")
 
+        # Font size is a percent of one preview cell's pixel height — same
+        # contract as OsdElementWidget, just using this pane's cells.
+        _cw, ch = self._cell_size()
         scale = max(0.5, min(2.0, self._placed.scale))
-        eh = er.height()
-        title_px = max(8, int(eh * 0.28 * scale))
-        value_px = max(11, int(eh * 0.50 * scale))
+        self._title_px = max(7, int(ch * TITLE_PCT_OF_CELL * scale))
+        self._value_px = max(8, int(ch * VALUE_PCT_OF_CELL * scale))
         tf = QFont()
-        tf.setPixelSize(title_px)
-        vf = QFont()
-        vf.setPixelSize(value_px)
-        vf.setBold(True)
+        tf.setPixelSize(self._title_px)
         self.title_label.setFont(tf)
+        vf = QFont()
+        vf.setPixelSize(self._value_px)
+        vf.setBold(True)
         self.value_label.setFont(vf)
+
+        # Re-render the value HTML with the new font sizes.
+        self._refresh_value_text()
+
+        # Compute icon size (sized to the value font).
+        iw = ih = 0
+        if self._raw_icon is not None and not self._raw_icon.isNull():
+            target = max(12, int(self._value_px * 1.25))
+            scaled = self._raw_icon.scaled(
+                target, target, Qt.KeepAspectRatio, Qt.SmoothTransformation
+            )
+            tinted = _tinted_pixmap(scaled, value_color)
+            self.icon_label.setPixmap(tinted)
+            iw = tinted.width()
+            ih = tinted.height()
+            self.icon_label.show()
+        else:
+            self.icon_label.hide()
+
+        # Tight content heights from font metrics so the title and body sit
+        # right next to each other, then centre the [title][body] group
+        # vertically inside the inner rect.
+        title_metrics_h = QFontMetrics(tf).height() if show_title else 0
+        value_metrics_h = QFontMetrics(vf).height()
+        body_h = max(value_metrics_h, ih)
+        v_gap = -2 if show_title else 0  # tight gap between title and body
+        group_h = title_metrics_h + v_gap + body_h
+        group_y = inner.y() + (inner.height() - group_h) // 2
+
+        title_y = group_y
+        body_top = title_y + title_metrics_h + v_gap
+
+        if show_title:
+            self.title_label.setGeometry(inner.x(), title_y, inner.width(), title_metrics_h)
+
+        # Natural width of the rich-text value (value + optional unit).
+        self.value_label.adjustSize()
+        vw = self.value_label.sizeHint().width()
+        gap = 4 if iw > 0 else 0
+        group_w = iw + gap + vw
+
+        if self._placed.alignment == "left":
+            group_x = inner.x()
+        elif self._placed.alignment == "right":
+            group_x = inner.right() - group_w
+        else:
+            group_x = inner.x() + (inner.width() - group_w) // 2
+
+        if iw > 0:
+            icon_y = body_top + (body_h - ih) // 2
+            self.icon_label.setGeometry(group_x, icon_y, iw, ih)
+        self.value_label.setGeometry(group_x + iw + gap, body_top, vw, body_h)
 
     # ----- painting --------------------------------------------------
     def paintEvent(self, _e) -> None:  # noqa: N802
@@ -262,7 +350,7 @@ class CustomElementDialog(QDialog):
             self.preset.addItem("(blank)", None)
             for et in registry.all():
                 self.preset.addItem(et.name, et.type_id)
-            form.addRow("Based on:", self.preset)
+            form.addRow("Preset:", self.preset)
 
         self.name = QLineEdit("My Element")
 
@@ -280,15 +368,15 @@ class CustomElementDialog(QDialog):
         completer.setCaseSensitivity(Qt.CaseInsensitive)
         self.field.setCompleter(completer)
 
-        self.fmt = QLineEdit("{value}")
+        self.fmt = QLineEdit("{value:.2f}")
         self.unit = QLineEdit("")
 
         self.width = QSpinBox()
         self.width.setRange(2, 40)
-        self.width.setValue(6)
+        self.width.setValue(4)
         self.height = QSpinBox()
         self.height.setRange(2, 30)
-        self.height.setValue(4)
+        self.height.setValue(3)
 
         # Style fields
         self._color: Optional[str] = None
@@ -318,12 +406,35 @@ class CustomElementDialog(QDialog):
         self.alignment.addItems(["left", "center", "right"])
         self.alignment.setCurrentText("center")
 
+        # Icon picker: combo lists "(none)" + every built-in (with thumbnail).
+        # Browse button appends a custom-file entry and selects it.
+        self.icon_combo = QComboBox()
+        self.icon_combo.addItem("(none)", None)
+        for name in BUILTIN_ICON_NAMES:
+            ip = builtin_icon_path(name)
+            if ip is None:
+                continue
+            self.icon_combo.addItem(
+                QIcon(str(ip)),
+                name.replace("_", " ").title(),
+                f"{BUILTIN_ICON_PREFIX}{name}",
+            )
+        self.icon_browse = QPushButton("Browse…")
+        self.icon_browse.clicked.connect(self._browse_icon)
+        icon_row = QHBoxLayout()
+        icon_row.setContentsMargins(0, 0, 0, 0)
+        icon_row.addWidget(self.icon_combo, 1)
+        icon_row.addWidget(self.icon_browse)
+        icon_widget = QWidget()
+        icon_widget.setLayout(icon_row)
+
         form.addRow("Title:", self.name)
         form.addRow("Field:", self.field)
         form.addRow("Format ({value}):", self.fmt)
-        form.addRow("Unit (informational):", self.unit)
+        form.addRow("Unit:", self.unit)
         form.addRow("Width (cells):", self.width)
         form.addRow("Height (cells):", self.height)
+        form.addRow("Icon:", icon_widget)
         form.addRow("Color:", color_widget)
         form.addRow("Font scale:", self.scale)
         form.addRow("Alignment:", self.alignment)
@@ -364,6 +475,7 @@ class CustomElementDialog(QDialog):
             self.height.valueChanged,
             self.scale.valueChanged,
             self.alignment.currentTextChanged,
+            self.icon_combo.currentIndexChanged,
         ):
             sig.connect(self._refresh_preview)
 
@@ -391,6 +503,50 @@ class CustomElementDialog(QDialog):
         self.color_swatch.setStyleSheet(theme.color_swatch_qss("white"))
         self._refresh_preview()
 
+    # ----- icon picker -----------------------------------------------
+    def _icon_filter(self) -> str:
+        return "Image files (*.png *.jpg *.jpeg *.bmp *.svg *.webp);;All files (*.*)"
+
+    def _browse_icon(self) -> None:
+        path_str, _ = QFileDialog.getOpenFileName(
+            self, "Choose icon", "", self._icon_filter()
+        )
+        if not path_str:
+            return
+        # Replace any previously-appended custom-file entry so the combo
+        # doesn't accumulate duplicates after multiple browses.
+        for i in reversed(range(self.icon_combo.count())):
+            data = self.icon_combo.itemData(i)
+            if isinstance(data, str) and not data.startswith(BUILTIN_ICON_PREFIX):
+                self.icon_combo.removeItem(i)
+        path = Path(path_str)
+        pm = QPixmap(str(path))
+        icon = QIcon(pm) if not pm.isNull() else QIcon()
+        self.icon_combo.addItem(icon, path.name, str(path))
+        self.icon_combo.setCurrentIndex(self.icon_combo.count() - 1)
+
+    def _set_icon_in_combo(self, icon_id: Optional[str]) -> None:
+        """Select the combo entry matching ``icon_id``, appending a custom-file
+        entry if it points at a file outside the built-in catalog."""
+        if not icon_id:
+            self.icon_combo.setCurrentIndex(0)
+            return
+        # Try to find an existing matching entry.
+        for i in range(self.icon_combo.count()):
+            if self.icon_combo.itemData(i) == icon_id:
+                self.icon_combo.setCurrentIndex(i)
+                return
+        # Custom-file path that isn't in the combo yet.
+        if not icon_id.startswith(BUILTIN_ICON_PREFIX):
+            path = Path(icon_id)
+            pm = QPixmap(str(path))
+            icon = QIcon(pm) if not pm.isNull() else QIcon()
+            self.icon_combo.addItem(icon, path.name, icon_id)
+            self.icon_combo.setCurrentIndex(self.icon_combo.count() - 1)
+        else:
+            # Built-in name we don't have any more — fall back to (none).
+            self.icon_combo.setCurrentIndex(0)
+
     # ----- preset application ----------------------------------------
     def _apply_preset(self, idx: int) -> None:
         if self.preset is None:
@@ -402,7 +558,8 @@ class CustomElementDialog(QDialog):
         et = self.registry.get(type_id)
         if et is None:
             return
-        widgets = (self.name, self.field, self.fmt, self.unit, self.width, self.height)
+        widgets = (self.name, self.field, self.fmt, self.unit,
+                   self.width, self.height, self.icon_combo)
         for w in widgets:
             w.blockSignals(True)
         try:
@@ -416,6 +573,7 @@ class CustomElementDialog(QDialog):
             self.unit.setText(et.unit)
             self.width.setValue(et.width)
             self.height.setValue(et.height)
+            self._set_icon_in_combo(et.icon)
         finally:
             for w in widgets:
                 w.blockSignals(False)
@@ -426,6 +584,7 @@ class CustomElementDialog(QDialog):
         widgets = (
             self.name, self.field, self.fmt, self.unit,
             self.width, self.height, self.scale, self.alignment,
+            self.icon_combo,
         )
         for w in widgets:
             w.blockSignals(True)
@@ -444,6 +603,7 @@ class CustomElementDialog(QDialog):
             idx = self.alignment.findText(placed.alignment)
             if idx >= 0:
                 self.alignment.setCurrentIndex(idx)
+            self._set_icon_in_combo(placed.icon)
         finally:
             for w in widgets:
                 w.blockSignals(False)
@@ -458,15 +618,18 @@ class CustomElementDialog(QDialog):
     def _build_placed(self, instance_id: str) -> PlacedElement:
         return PlacedElement(
             instance_id=instance_id,
-            name=(self.name.text() or "Custom").strip(),
+            # name is .strip()'d intentionally: a blank title turns into "" and
+            # the renderer hides the title row.
+            name=self.name.text().strip(),
             field=(self.field.currentText() or "altitude").strip(),
-            fmt=self.fmt.text() or "{value}",
+            fmt=self.fmt.text() or "{value:.2f}",
             unit=self.unit.text().strip(),
             width=int(self.width.value()),
             height=int(self.height.value()),
             color=self._color,
             scale=float(self.scale.value()),
             alignment=self.alignment.currentText(),
+            icon=self.icon_combo.currentData(),
             x=0,
             y=0,
         )

@@ -1,15 +1,26 @@
+from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QDialog,
+    QFileDialog,
     QMainWindow,
     QMessageBox,
     QVBoxLayout,
     QWidget,
 )
 
-from ..config import DEFAULT_LAYOUT_NAME, LayoutStore, load_store, save_store
+from ..config import (
+    DEFAULT_LAYOUT_NAME,
+    LAYOUT_FILE_EXT,
+    LAYOUT_FILE_FILTER,
+    LayoutStore,
+    load_layout_file,
+    load_store,
+    save_layout_file,
+    save_store,
+)
 from . import theme
 from .custom_element_dialog import CustomElementDialog
 from .fullscreen import FullscreenOverlay
@@ -59,6 +70,8 @@ class ConfiguratorWindow(QMainWindow):
         self.status_bar.layout_selector.layoutCreated.connect(self._create_layout)
         self.status_bar.layout_selector.layoutRenamed.connect(self._rename_layout)
         self.status_bar.layout_selector.layoutDeleted.connect(self._delete_layout)
+        self.status_bar.layout_selector.importRequested.connect(self._import_layout)
+        self.status_bar.layout_selector.exportRequested.connect(self._export_layout)
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.timeout.connect(self.canvas.refresh_values)
@@ -182,6 +195,58 @@ class ConfiguratorWindow(QMainWindow):
         save_store(self.store, self.ctx.registry)
         self._refresh_layout_selector()
         self._render_active_layout()
+
+    # ----- .layout import / export ----------------------------------
+    def _unique_layout_name(self, base: str) -> str:
+        if base not in self.store.layouts:
+            return base
+        i = 2
+        while f"{base} ({i})" in self.store.layouts:
+            i += 1
+        return f"{base} ({i})"
+
+    def _import_layout(self) -> None:
+        path_str, _ = QFileDialog.getOpenFileName(
+            self, "Import layout", "", LAYOUT_FILE_FILTER
+        )
+        if not path_str:
+            return
+        try:
+            name, placed = load_layout_file(Path(path_str))
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "Import failed",
+                f"Couldn't read this layout file.\n\n{exc}",
+            )
+            return
+        final_name = self._unique_layout_name(name)
+        # Persist the current canvas to the outgoing layout first.
+        self.store.layouts[self.store.active] = self.canvas.placed_elements()
+        self.store.layouts[final_name] = placed
+        self.store.active = final_name
+        save_store(self.store, self.ctx.registry)
+        self._refresh_layout_selector()
+        self._render_active_layout()
+
+    def _export_layout(self) -> None:
+        # Snapshot the canvas so unsaved edits go to the file too.
+        current = self.canvas.placed_elements()
+        active = self.store.active
+        suggested = f"{active.replace(' ', '_')}{LAYOUT_FILE_EXT}"
+        path_str, _ = QFileDialog.getSaveFileName(
+            self, "Export layout", suggested, LAYOUT_FILE_FILTER
+        )
+        if not path_str:
+            return
+        path = Path(path_str)
+        if path.suffix.lower() != LAYOUT_FILE_EXT:
+            path = path.with_suffix(LAYOUT_FILE_EXT)
+        try:
+            save_layout_file(path, active, current)
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "Export failed", f"Couldn't write the layout file.\n\n{exc}"
+            )
 
     # ----- fullscreen ------------------------------------------------
     def _open_fullscreen(self) -> None:

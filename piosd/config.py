@@ -12,6 +12,11 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 DEFAULT_LAYOUT_NAME = "Default"
 SCHEMA_VERSION = 3   # V3: flat self-contained placements (no type_id/style nesting)
 
+# Single-layout export format (for sharing one layout between machines).
+LAYOUT_FILE_EXT = ".layout"
+LAYOUT_FILE_VERSION = 2   # V2 .layout: flat placements, no custom_types
+LAYOUT_FILE_FILTER = "PiOSD layout (*.layout)"
+
 
 @dataclass
 class LayoutStore:
@@ -35,7 +40,7 @@ class LayoutStore:
 # ----- serialisation ------------------------------------------------
 _PLACED_FIELDS = (
     "instance_id", "name", "field", "fmt", "unit", "width", "height",
-    "color", "scale", "alignment", "x", "y",
+    "color", "scale", "alignment", "icon", "x", "y",
 )
 
 
@@ -50,13 +55,14 @@ def _placed_from_dict_v3(d: dict) -> Optional[PlacedElement]:
             instance_id=str(d["instance_id"]),
             name=str(d.get("name", "Custom")),
             field=str(d.get("field", "altitude")),
-            fmt=str(d.get("fmt", "{value}")),
+            fmt=str(d.get("fmt", "{value:.2f}")),
             unit=str(d.get("unit", "")),
-            width=int(d.get("width", 6)),
-            height=int(d.get("height", 4)),
+            width=int(d.get("width", 4)),
+            height=int(d.get("height", 3)),
             color=d.get("color"),
             scale=float(d.get("scale", 1.0)),
             alignment=str(d.get("alignment", "center")),
+            icon=d.get("icon"),
             x=int(d.get("x", 0)),
             y=int(d.get("y", 0)),
         )
@@ -107,11 +113,66 @@ def _placed_from_legacy(p_data: dict, types: Dict[str, OsdElementType]) -> Optio
             color=style.get("color"),
             scale=float(style.get("scale", 1.0)),
             alignment=str(style.get("alignment", "center")),
+            icon=t.icon,
             x=int(p_data.get("x", 0)),
             y=int(p_data.get("y", 0)),
         )
     except Exception:
         return None
+
+
+# ----- single-layout import / export --------------------------------
+def export_layout_dict(name: str, placed: List[PlacedElement]) -> dict:
+    """Build a self-contained, portable layout dict. Each placement is fully
+    inline (V3 schema) — no separate type catalog needed at the receiving
+    end."""
+    return {
+        "version": LAYOUT_FILE_VERSION,
+        "name": name,
+        "placed": [_placed_to_dict(p) for p in placed],
+    }
+
+
+def save_layout_file(path: Path, name: str, placed: List[PlacedElement]) -> None:
+    """Atomically write a layout to ``path`` (caller should ensure the
+    ``.layout`` suffix)."""
+    data = export_layout_dict(name, placed)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(path)
+
+
+def load_layout_file(path: Path) -> tuple:
+    """Parse a .layout file. Returns ``(name, placed)``. Accepts V2 (flat
+    placements) and V1 (type_id + custom_types) on the way in.
+
+    Raises ``ValueError`` on malformed input.
+    """
+    try:
+        data = json.loads(path.read_text())
+    except Exception as exc:
+        raise ValueError(f"could not read layout file: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("layout file root must be a JSON object")
+    name = str(data.get("name") or path.stem or "Imported")
+    items = data.get("placed", [])
+    if not isinstance(items, list):
+        raise ValueError("layout file is missing a 'placed' array")
+    version = int(data.get("version", 1))
+    placed: List[PlacedElement] = []
+    if version >= 2:
+        for d in items:
+            p = _placed_from_dict_v3(d)
+            if p is not None:
+                placed.append(p)
+    else:
+        # Legacy V1 .layout had type_id + nested style + a custom_types section.
+        types = _legacy_type_lookup(data)
+        for d in items:
+            p = _placed_from_legacy(d, types)
+            if p is not None:
+                placed.append(p)
+    return name, placed
 
 
 # ----- public API ---------------------------------------------------

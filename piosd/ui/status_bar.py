@@ -46,6 +46,8 @@ class LayoutSelector(QWidget):
 
     layoutSwitched = Signal(str)
     layoutCreated = Signal(str)
+    importRequested = Signal()
+    exportRequested = Signal()
     layoutRenamed = Signal(str, str)
     layoutDeleted = Signal(str)
 
@@ -75,6 +77,9 @@ class LayoutSelector(QWidget):
         menu.addAction("New layout…", self._on_new)
         menu.addAction("Rename current…", self._on_rename)
         menu.addAction("Delete current", self._on_delete)
+        menu.addSeparator()
+        menu.addAction("Import .layout…", self.importRequested.emit)
+        menu.addAction("Export current as .layout…", self.exportRequested.emit)
         self.menu_btn.setMenu(menu)
         row.addWidget(self.menu_btn)
 

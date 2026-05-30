@@ -18,6 +18,9 @@ hiddenimports += collect_submodules("pymavlink.dialects.v10")
 
 datas = []
 datas += collect_data_files("pymavlink", includes=["**/*.xml"])
+# Ship the built-in OSD element icons inside the bundle so the resolver
+# (piosd/osd/registry.py) finds them at runtime.
+datas += [("piosd/icons/*.png", "piosd/icons")]
 
 a = Analysis(
     ["run.py"],
