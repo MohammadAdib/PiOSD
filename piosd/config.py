@@ -12,6 +12,10 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 DEFAULT_LAYOUT_NAME = "Default"
 SCHEMA_VERSION = 3   # V3: flat self-contained placements (no type_id/style nesting)
 
+# Bundled Default.layout seeds the Default layout on first launch (no config
+# file yet). Same .layout format the user can import/export.
+BUNDLED_DEFAULT_LAYOUT = Path(__file__).resolve().parent / "Default.layout"
+
 DEFAULT_ASPECT_RATIO = "16:9"
 SUPPORTED_ASPECT_RATIOS = ("16:9", "4:3")
 
@@ -184,9 +188,24 @@ def load_layout_file(path: Path) -> tuple:
 
 
 # ----- public API ---------------------------------------------------
+def _seed_default_layout() -> List[PlacedElement]:
+    """Read the bundled Default.layout so a first-launch user gets a curated
+    layout instead of an empty grid. Falls back to [] on any error."""
+    if not BUNDLED_DEFAULT_LAYOUT.exists():
+        return []
+    try:
+        _name, placed = load_layout_file(BUNDLED_DEFAULT_LAYOUT)
+        return placed
+    except Exception:
+        return []
+
+
 def load_store() -> LayoutStore:
     if not CONFIG_FILE.exists():
         store = LayoutStore()
+        seed = _seed_default_layout()
+        if seed:
+            store.layouts[DEFAULT_LAYOUT_NAME] = seed
         store.ensure_active()
         return store
     try:

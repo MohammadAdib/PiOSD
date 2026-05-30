@@ -21,6 +21,8 @@ datas += collect_data_files("pymavlink", includes=["**/*.xml"])
 # Ship the built-in OSD element icons inside the bundle so the resolver
 # (piosd/osd/registry.py) finds them at runtime.
 datas += [("piosd/icons/*.png", "piosd/icons")]
+# Seed Default.layout — loaded on first launch when no config exists yet.
+datas += [("piosd/Default.layout", "piosd")]
 
 a = Analysis(
     ["run.py"],
