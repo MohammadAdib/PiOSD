@@ -36,12 +36,19 @@ from . import theme
 from .osd_widget import TITLE_PCT_OF_CELL, VALUE_PCT_OF_CELL, _tinted_pixmap
 
 
-# Canvas cells are 16/40 wide × 9/30 tall (40x30 grid over a 16:9 video).
+# Canvas cells get their aspect from the chosen video aspect ratio:
+#   16:9 video over 40x30 grid -> cell is 16/40 : 9/30 (wider than tall).
+#   4:3 video over 40x30 grid -> cell is 4/40 : 3/30 (square).
 # Preserve the same per-cell aspect in the preview so the element looks the
 # same shape it'll have on the real canvas.
-_CANVAS_CELL_W = 16.0 / 40.0
-_CANVAS_CELL_H = 9.0 / 30.0
 ELEMENT_BORDER_CELLS = 1   # padding cells around the element on each side
+
+
+def _cell_aspect_terms(aspect_ratio: str) -> tuple:
+    """Return (cell_w, cell_h) per-cell aspect terms for the given video AR."""
+    if aspect_ratio == "4:3":
+        return 4.0 / 40.0, 3.0 / 30.0
+    return 16.0 / 40.0, 9.0 / 30.0
 
 
 class ElementPreviewPane(QFrame):
@@ -51,9 +58,11 @@ class ElementPreviewPane(QFrame):
     rounded-rect dashed-accent backdrop as the editor on Screen A.
     """
 
-    def __init__(self, telemetry: TelemetryStore, parent=None) -> None:
+    def __init__(self, telemetry: TelemetryStore,
+                 aspect_ratio: str = "16:9", parent=None) -> None:
         super().__init__(parent)
         self.telemetry = telemetry
+        self._aspect_ratio = aspect_ratio
         self.setStyleSheet(f"background:{theme.CANVAS_BG};")
         self.setMinimumSize(420, 240)
 
@@ -93,7 +102,8 @@ class ElementPreviewPane(QFrame):
         w = max(1, self.width())
         h = max(1, self.height())
         cols, rows = self._grid_dims()
-        target_ar = (cols * _CANVAS_CELL_W) / max(1e-6, rows * _CANVAS_CELL_H)
+        cw, ch = _cell_aspect_terms(self._aspect_ratio)
+        target_ar = (cols * cw) / max(1e-6, rows * ch)
         if w / h > target_ar:
             new_w = int(h * target_ar)
             return QRect((w - new_w) // 2, 0, new_w, h)
@@ -324,11 +334,13 @@ class CustomElementDialog(QDialog):
         registry: ElementRegistry,
         telemetry: TelemetryStore,
         placed: Optional[PlacedElement] = None,
+        aspect_ratio: str = "16:9",
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.registry = registry
         self.telemetry = telemetry
+        self._aspect_ratio = aspect_ratio
         self._is_edit = placed is not None
         self._existing_iid = placed.instance_id if placed else None
         self.setWindowTitle("Edit OSD Element" if self._is_edit else "Add OSD Element")
@@ -451,7 +463,7 @@ class CustomElementDialog(QDialog):
         preview_label.setStyleSheet(theme.muted_label_qss())
         right_layout.addWidget(preview_label)
 
-        self.preview = ElementPreviewPane(telemetry, right_widget)
+        self.preview = ElementPreviewPane(telemetry, self._aspect_ratio, right_widget)
         right_layout.addWidget(self.preview, 1)
 
         body.addWidget(right_widget, 1)

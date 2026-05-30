@@ -34,13 +34,30 @@ class VideoCanvas(QWidget):
         self._widgets: Dict[str, OsdElementWidget] = {}
         self._show_grid = True
         self._hover_cell: Optional[Tuple[int, int]] = None
+        self._aspect_ratio = 16.0 / 9.0        # default; set via set_aspect_ratio
 
-    # ----- geometry --------------------------------------------------
+    # ----- aspect ratio + geometry ----------------------------------
+    def set_aspect_ratio(self, ratio_str: str) -> None:
+        """Switch the video area to 16:9 or 4:3. Repositions everything since
+        cell sizes (and therefore element pixel positions / fonts) change."""
+        if ratio_str == "16:9":
+            ar = 16.0 / 9.0
+        elif ratio_str == "4:3":
+            ar = 4.0 / 3.0
+        else:
+            return
+        if abs(ar - self._aspect_ratio) < 1e-6:
+            return
+        self._aspect_ratio = ar
+        for pl in self._placed:
+            self._update_widget_geometry(pl)
+        self.update()
+
     def video_rect(self) -> QRect:
-        """Largest 16:9 rectangle that fits the widget (letterboxed)."""
+        """Largest rectangle of the chosen aspect ratio that fits the widget."""
         w = max(1, self.width())
         h = max(1, self.height())
-        ar = 16 / 9
+        ar = self._aspect_ratio
         if w / h > ar:
             new_w = int(h * ar)
             return QRect((w - new_w) // 2, 0, new_w, h)
@@ -94,10 +111,18 @@ class VideoCanvas(QWidget):
         r = self.video_rect()
 
         if self._frame_pix is not None:
+            # Crop-fit: scale to fully fill the video rect (expanding past
+            # the target if necessary), then clip + centre so the visible
+            # area is exactly the video rect with the chosen aspect ratio.
             scaled = self._frame_pix.scaled(
-                r.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+                r.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
             )
-            p.drawPixmap(r, scaled)
+            p.save()
+            p.setClipRect(r)
+            dx = r.x() - (scaled.width() - r.width()) // 2
+            dy = r.y() - (scaled.height() - r.height()) // 2
+            p.drawPixmap(dx, dy, scaled)
+            p.restore()
         else:
             # CANVAS_BG already filled the full widget above, so the video
             # rect is already black — just label it.

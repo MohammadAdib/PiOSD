@@ -130,6 +130,46 @@ class LayoutSelector(QWidget):
             self.layoutDeleted.emit(name)
 
 
+class AspectRatioSelector(QWidget):
+    """Tiny combobox for switching the video area between 16:9 and 4:3."""
+
+    aspectChanged = Signal(str)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._suppress = False
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+
+        label = QLabel("AR")
+        label.setStyleSheet(theme.secondary_label_qss())
+        row.addWidget(label)
+
+        self.combo = QComboBox()
+        self.combo.addItems(["16:9", "4:3"])
+        self.combo.setStyleSheet(theme.combo_qss())
+        self.combo.currentTextChanged.connect(self._on_changed)
+        row.addWidget(self.combo)
+
+    def set_current(self, ratio: str) -> None:
+        self._suppress = True
+        try:
+            idx = self.combo.findText(ratio)
+            if idx >= 0:
+                self.combo.setCurrentIndex(idx)
+        finally:
+            self._suppress = False
+
+    def current(self) -> str:
+        return self.combo.currentText()
+
+    def _on_changed(self, ratio: str) -> None:
+        if self._suppress or not ratio:
+            return
+        self.aspectChanged.emit(ratio)
+
+
 class StatusBar(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -157,6 +197,10 @@ class StatusBar(QWidget):
         layout.addWidget(self.fc_dot)
         layout.addWidget(self.fc_label)
         layout.addStretch(1)
+
+        self.aspect_selector = AspectRatioSelector()
+        layout.addWidget(self.aspect_selector)
+        layout.addSpacing(12)
 
         self.layout_selector = LayoutSelector()
         layout.addWidget(self.layout_selector)

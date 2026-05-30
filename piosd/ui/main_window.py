@@ -72,6 +72,7 @@ class ConfiguratorWindow(QMainWindow):
         self.status_bar.layout_selector.layoutDeleted.connect(self._delete_layout)
         self.status_bar.layout_selector.importRequested.connect(self._import_layout)
         self.status_bar.layout_selector.exportRequested.connect(self._export_layout)
+        self.status_bar.aspect_selector.aspectChanged.connect(self._on_aspect_changed)
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.timeout.connect(self.canvas.refresh_values)
@@ -95,8 +96,15 @@ class ConfiguratorWindow(QMainWindow):
         # Custom types are inlined on each PlacedElement now — no registry
         # add_existing pass needed. The registry only holds built-in presets.
         self.store = load_store()
+        self.canvas.set_aspect_ratio(self.store.aspect_ratio)
+        self.status_bar.aspect_selector.set_current(self.store.aspect_ratio)
         self._refresh_layout_selector()
         self._render_active_layout()
+
+    def _on_aspect_changed(self, ratio: str) -> None:
+        self.store.aspect_ratio = ratio
+        self.canvas.set_aspect_ratio(ratio)
+        save_store(self.store, self.ctx.registry)
 
     def _render_active_layout(self) -> None:
         self._suppress_save = True
@@ -115,7 +123,8 @@ class ConfiguratorWindow(QMainWindow):
         """User left-clicked the grid at (gx, gy) — open the dialog in Add
         mode and place the resulting element centred on that cell."""
         dlg = CustomElementDialog(
-            self.ctx.registry, self.ctx.telemetry, placed=None, parent=self
+            self.ctx.registry, self.ctx.telemetry, placed=None,
+            aspect_ratio=self.store.aspect_ratio, parent=self,
         )
         if dlg.exec() != QDialog.Accepted:
             return
@@ -133,7 +142,8 @@ class ConfiguratorWindow(QMainWindow):
         if old is None:
             return
         dlg = CustomElementDialog(
-            self.ctx.registry, self.ctx.telemetry, placed=old, parent=self
+            self.ctx.registry, self.ctx.telemetry, placed=old,
+            aspect_ratio=self.store.aspect_ratio, parent=self,
         )
         if dlg.exec() != QDialog.Accepted:
             return
@@ -257,7 +267,11 @@ class ConfiguratorWindow(QMainWindow):
         except Exception:
             pass
 
-        fs = FullscreenOverlay(self.ctx, self.canvas.placed_elements())
+        fs = FullscreenOverlay(
+            self.ctx,
+            self.canvas.placed_elements(),
+            aspect_ratio=self.store.aspect_ratio,
+        )
         fs.closed.connect(self._on_fullscreen_closed)
         self._fullscreen = fs
         self.hide()

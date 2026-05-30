@@ -18,7 +18,8 @@ class FullscreenOverlay(QWidget):
 
     closed = Signal()
 
-    def __init__(self, app_ctx, placed: List[PlacedElement]) -> None:
+    def __init__(self, app_ctx, placed: List[PlacedElement],
+                 aspect_ratio: str = "16:9") -> None:
         super().__init__()
         self.ctx = app_ctx
         self.placed = list(placed)
@@ -29,6 +30,7 @@ class FullscreenOverlay(QWidget):
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
 
+        self._aspect_ratio = 4.0 / 3.0 if aspect_ratio == "4:3" else 16.0 / 9.0
         self._frame_pix: Optional[QPixmap] = None
         self._widgets: Dict[str, OsdElementWidget] = {}
 
@@ -50,7 +52,7 @@ class FullscreenOverlay(QWidget):
     def video_rect(self) -> QRect:
         w = max(1, self.width())
         h = max(1, self.height())
-        ar = 16 / 9
+        ar = self._aspect_ratio
         if w / h > ar:
             new_w = int(h * ar)
             return QRect((w - new_w) // 2, 0, new_w, h)
@@ -82,10 +84,17 @@ class FullscreenOverlay(QWidget):
         p.fillRect(self.rect(), QColor("black"))
         r = self.video_rect()
         if self._frame_pix is not None:
+            # Crop-fit so the chosen aspect ratio always fills regardless of
+            # the camera's native AR.
             scaled = self._frame_pix.scaled(
-                r.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+                r.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
             )
-            p.drawPixmap(r, scaled)
+            p.save()
+            p.setClipRect(r)
+            dx = r.x() - (scaled.width() - r.width()) // 2
+            dy = r.y() - (scaled.height() - r.height()) // 2
+            p.drawPixmap(dx, dy, scaled)
+            p.restore()
         else:
             p.setPen(QColor(160, 160, 170))
             f = p.font()

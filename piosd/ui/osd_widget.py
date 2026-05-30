@@ -1,10 +1,17 @@
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPixmap
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QImage,
+    QPainter,
+    QPixmap,
+    QTextDocument,
+)
 from PySide6.QtWidgets import (
     QFrame,
-    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -23,6 +30,174 @@ from . import theme
 # resizes (cells get bigger or smaller), the text scales with it.
 TITLE_PCT_OF_CELL = 0.55
 VALUE_PCT_OF_CELL = 0.85
+
+
+def _luminance(color: QColor) -> float:
+    """Rec.709 relative luminance, 0..1."""
+    return 0.2126 * color.redF() + 0.7152 * color.greenF() + 0.0722 * color.blueF()
+
+
+def _smart_outline_color(text_color_str: str) -> QColor:
+    """Black outline for light text, white outline for dark text."""
+    c = QColor(text_color_str)
+    if not c.isValid():
+        return QColor("black")
+    return QColor("black") if _luminance(c) > 0.5 else QColor("white")
+
+
+class OutlinedLabel(QLabel):
+    """QLabel that paints its (rich) text with a thick contrasting outline so
+    the content reads cleanly over any video. The outline colour is set by
+    the caller (see _smart_outline_color); ``outline_width = 0`` short-
+    circuits back to plain QLabel rendering for editor mode."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setTextFormat(Qt.RichText)
+        self._outline_width = 0
+        self._outline_color = QColor("black")
+        # Cache the rasterised text + outline so we don't re-render every paint.
+        self._cache_key = None
+        self._text_img: Optional[QImage] = None
+        self._outline_img: Optional[QImage] = None
+
+    def setOutlineWidth(self, w: int) -> None:
+        w = max(0, int(w))
+        if w != self._outline_width:
+            self._outline_width = w
+            self._cache_key = None
+            self.update()
+
+    def setOutlineColor(self, color) -> None:
+        c = QColor(color)
+        if c.rgba() != self._outline_color.rgba():
+            self._outline_color = c
+            self._cache_key = None
+            self.update()
+
+    def setText(self, text) -> None:  # noqa: N802
+        super().setText(text)
+        self._cache_key = None
+        self.updateGeometry()
+
+    def setFont(self, font) -> None:  # noqa: N802
+        super().setFont(font)
+        self._cache_key = None
+        self.updateGeometry()
+
+    def _text_doc_size(self) -> QSize:
+        text = self.text()
+        if not text:
+            return QSize(0, 0)
+        doc = QTextDocument()
+        doc.setDefaultFont(self.font())
+        if self.textFormat() == Qt.PlainText:
+            doc.setPlainText(text)
+        else:
+            doc.setHtml(text)
+        doc.setTextWidth(-1)
+        return doc.size().toSize()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        s = self._text_doc_size()
+        ow = self._outline_width
+        return QSize(s.width() + 2 * ow, s.height() + 2 * ow)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return self.sizeHint()
+
+    def _build_cache(self) -> None:
+        text = self.text()
+        if not text:
+            self._text_img = None
+            self._outline_img = None
+            return
+
+        doc = QTextDocument()
+        doc.setDefaultFont(self.font())
+        if self.textFormat() == Qt.PlainText:
+            doc.setPlainText(text)
+        else:
+            doc.setHtml(text)
+        doc.setTextWidth(-1)
+        size = doc.size().toSize()
+        if size.width() <= 0 or size.height() <= 0:
+            self._text_img = None
+            self._outline_img = None
+            return
+
+        text_img = QImage(size, QImage.Format_ARGB32_Premultiplied)
+        text_img.fill(Qt.transparent)
+        tp = QPainter(text_img)
+        tp.setRenderHint(QPainter.Antialiasing)
+        tp.setRenderHint(QPainter.TextAntialiasing)
+        doc.drawContents(tp)
+        tp.end()
+        self._text_img = text_img
+
+        if self._outline_width <= 0:
+            self._outline_img = None
+            return
+
+        outline_img = QImage(text_img.size(), QImage.Format_ARGB32_Premultiplied)
+        outline_img.fill(Qt.transparent)
+        op = QPainter(outline_img)
+        op.drawImage(0, 0, text_img)
+        op.setCompositionMode(QPainter.CompositionMode_SourceIn)
+        op.fillRect(outline_img.rect(), self._outline_color)
+        op.end()
+        self._outline_img = outline_img
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        if self._outline_width <= 0:
+            # No outline requested — fall back to normal QLabel rendering
+            # (uses QSS colour, supports rich text, etc.).
+            super().paintEvent(_e)
+            return
+
+        key = (
+            self.text(),
+            self.font().pixelSize(),
+            self.font().bold(),
+            self._outline_color.rgba(),
+            self._outline_width,
+        )
+        if key != self._cache_key:
+            self._cache_key = key
+            self._build_cache()
+        if self._text_img is None:
+            return
+
+        text_img = self._text_img
+        outline_img = self._outline_img
+        align = self.alignment()
+        tw, th = text_img.width(), text_img.height()
+        ow = self._outline_width
+        # Inset by ow at the edges so the outline stamps don't get clipped by
+        # the widget's bounds on left/right/top/bottom-aligned text.
+        if align & Qt.AlignRight:
+            x = self.width() - tw - ow
+        elif align & Qt.AlignHCenter:
+            x = (self.width() - tw) // 2
+        else:
+            x = ow
+        if align & Qt.AlignBottom:
+            y = self.height() - th - ow
+        elif align & Qt.AlignVCenter:
+            y = (self.height() - th) // 2
+        else:
+            y = ow
+
+        painter = QPainter(self)
+        ow2 = ow * ow
+        for dx in range(-ow, ow + 1):
+            for dy in range(-ow, ow + 1):
+                if dx == 0 and dy == 0:
+                    continue
+                if dx * dx + dy * dy > ow2:
+                    continue
+                painter.drawImage(x + dx, y + dy, outline_img)
+        painter.drawImage(x, y, text_img)
 
 
 def _tinted_pixmap(pix: QPixmap, color_str: str) -> QPixmap:
@@ -93,7 +268,8 @@ class OsdElementWidget(QFrame):
         v.addStretch(1)
 
         # Title row — hidden when name is blank.
-        self.title_label = QLabel(placed.name)
+        self.title_label = OutlinedLabel()
+        self.title_label.setText(placed.name)
         # Bottom-align title text so the title sits right above the value row,
         # minimising the visual gap.
         self.title_label.setAlignment(Qt.AlignHCenter | Qt.AlignBottom)
@@ -121,8 +297,8 @@ class OsdElementWidget(QFrame):
         # Value + unit live as rich text inside a single label so they sit
         # adjacent to each other regardless of alignment. The two spans use
         # different font sizes (value large, unit at the title size).
-        self.value_label = QLabel("--")
-        self.value_label.setTextFormat(Qt.RichText)
+        self.value_label = OutlinedLabel()
+        self.value_label.setText("--")
         # Top-align value text so it sits flush under the title.
         self.value_label.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
         # Size to content so the stretchers can push the group around.
@@ -143,14 +319,10 @@ class OsdElementWidget(QFrame):
         self._raw_icon: Optional[QPixmap] = None
         self._load_icon()
 
-        # Drop shadow on visible labels in overlay mode.
-        if not draggable:
-            for lbl in (self.title_label, self.value_label):
-                eff = QGraphicsDropShadowEffect(lbl)
-                eff.setBlurRadius(theme.ELEMENT_OVERLAY_SHADOW_BLUR)
-                eff.setOffset(0, 0)
-                eff.setColor(QColor(0, 0, 0, theme.ELEMENT_OVERLAY_SHADOW_ALPHA))
-                lbl.setGraphicsEffect(eff)
+        # Overlay mode (Screen B) gets a thick contrasting text outline so the
+        # value/title read cleanly over arbitrary video. Editor mode keeps the
+        # backdrop for contrast and leaves outline width at 0.
+        self._overlay_outline_width = 3 if not draggable else 0
 
         self.apply_style()
         self.refresh()
@@ -171,18 +343,55 @@ class OsdElementWidget(QFrame):
     def _refresh_icon_pixmap(self) -> None:
         if self._raw_icon is None:
             return
-        # Icon matches the value font's rendered line height so the icon and
-        # value sit at the same Y with the same height inside the body row.
-        fm = QFontMetrics(self.value_label.font())
-        target = max(12, fm.height())
+        # Match the icon to the value label's actual rendered text size, not
+        # just the font ascent — QTextDocument adds line spacing on top.
+        vl = self.value_label
+        if isinstance(vl, OutlinedLabel):
+            text_size = vl._text_doc_size()
+            text_h = text_size.height()
+            ow = vl._outline_width
+        else:
+            text_h = QFontMetrics(vl.font()).height()
+            ow = 0
+        if text_h <= 0:
+            text_h = QFontMetrics(vl.font()).height()
+
+        pixmap_target = max(12, text_h)
         scaled = self._raw_icon.scaled(
-            target, target, Qt.KeepAspectRatio, Qt.SmoothTransformation
+            pixmap_target, pixmap_target,
+            Qt.KeepAspectRatio, Qt.SmoothTransformation,
         )
-        tinted = _tinted_pixmap(scaled, self.placed.color or "white")
-        self.icon_label.setPixmap(tinted)
-        # Force the label to match the value-line height exactly so the
-        # QHBoxLayout's vertical centering produces identical Y for both.
-        self.icon_label.setFixedSize(tinted.width(), target)
+        text_color = self.placed.color or "white"
+        tinted = _tinted_pixmap(scaled, text_color)
+
+        if ow <= 0:
+            final = tinted
+        else:
+            # Add the same contrasting border the text gets: stamp the icon
+            # in the outline colour at every offset within a radius of ow,
+            # then drop the tinted icon on top. Composite is bigger than the
+            # raw icon by ow on every side.
+            outline = _smart_outline_color(text_color)
+            outline_pix = _tinted_pixmap(scaled, outline.name())
+            final = QPixmap(tinted.width() + 2 * ow, tinted.height() + 2 * ow)
+            final.fill(Qt.transparent)
+            p = QPainter(final)
+            ow2 = ow * ow
+            for dx in range(-ow, ow + 1):
+                for dy in range(-ow, ow + 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    if dx * dx + dy * dy > ow2:
+                        continue
+                    p.drawPixmap(ow + dx, ow + dy, outline_pix)
+            p.drawPixmap(ow, ow, tinted)
+            p.end()
+
+        self.icon_label.setPixmap(final)
+        # icon_label height matches value_label.sizeHint().height() so the
+        # HBoxLayout aligns them at the same Y. Width includes the outline
+        # padding too.
+        self.icon_label.setFixedSize(final.width(), text_h + 2 * ow)
 
     # ----- style + fonts --------------------------------------------
     def apply_style(self) -> None:
@@ -195,7 +404,17 @@ class OsdElementWidget(QFrame):
         }
         align = align_map.get(self.placed.alignment, Qt.AlignCenter)
 
-        self.title_label.setText(self.placed.name)
+        # Title goes through OutlinedLabel as rich text — wrap in a span so
+        # the QTextDocument rasteriser picks up the dim colour. Editor mode
+        # (outline_width=0) falls back to plain QLabel rendering which uses
+        # the QSS colour set below.
+        if self.placed.name.strip():
+            self.title_label.setText(
+                f'<span style="color:{self._dim(self.placed.color or "white", 0.78 if self.draggable else 0.85)};">'
+                f'{self.placed.name}</span>'
+            )
+        else:
+            self.title_label.setText("")
         self.title_label.setAlignment(align)
         # Hide the title row entirely when the user left it blank.
         self.title_label.setVisible(bool(self.placed.name.strip()))
@@ -216,6 +435,8 @@ class OsdElementWidget(QFrame):
         value_color = self.placed.color or "white"
         dim_color = self._dim(value_color, 0.78 if self.draggable else 0.85)
 
+        # Title gets its colour via a wrapper span (used by OutlinedLabel's
+        # rich-text raster). Editor mode also relies on QSS for plain rendering.
         self.title_label.setStyleSheet(
             f"color:{dim_color}; background:transparent;"
         )
@@ -223,9 +444,18 @@ class OsdElementWidget(QFrame):
         # stays background-transparent.
         self.value_label.setStyleSheet("background:transparent;")
 
+        # Overlay-mode outline: thick contrasting border, colour flips based
+        # on the value's luminance (black outline on light text, white on dark).
+        outline_color = _smart_outline_color(value_color)
+        for lbl in (self.title_label, self.value_label):
+            lbl.setOutlineColor(outline_color)
+            lbl.setOutlineWidth(self._overlay_outline_width)
+
         self._update_fonts()
+        # refresh() rebuilds the value HTML with the new fonts/colour so
+        # _refresh_icon_pixmap can measure the actual rendered text size.
+        self.refresh()
         self._refresh_icon_pixmap()
-        self.refresh()           # rebuild value HTML with new fonts/colour
         self.update()
 
     @staticmethod

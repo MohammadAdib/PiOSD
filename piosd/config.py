@@ -12,6 +12,9 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 DEFAULT_LAYOUT_NAME = "Default"
 SCHEMA_VERSION = 3   # V3: flat self-contained placements (no type_id/style nesting)
 
+DEFAULT_ASPECT_RATIO = "16:9"
+SUPPORTED_ASPECT_RATIOS = ("16:9", "4:3")
+
 # Single-layout export format (for sharing one layout between machines).
 LAYOUT_FILE_EXT = ".layout"
 LAYOUT_FILE_VERSION = 2   # V2 .layout: flat placements, no custom_types
@@ -22,6 +25,9 @@ LAYOUT_FILE_FILTER = "PiOSD layout (*.layout)"
 class LayoutStore:
     layouts: Dict[str, List[PlacedElement]] = field(default_factory=dict)
     active: str = DEFAULT_LAYOUT_NAME
+    # Video aspect ratio is a global app setting, not per-layout. Persisted
+    # at the top level of the config file.
+    aspect_ratio: str = DEFAULT_ASPECT_RATIO
 
     def ensure_active(self) -> None:
         if not self.layouts:
@@ -29,6 +35,8 @@ class LayoutStore:
             self.active = DEFAULT_LAYOUT_NAME
         elif self.active not in self.layouts:
             self.active = next(iter(self.layouts))
+        if self.aspect_ratio not in SUPPORTED_ASPECT_RATIOS:
+            self.aspect_ratio = DEFAULT_ASPECT_RATIO
 
     def names(self) -> List[str]:
         return list(self.layouts.keys())
@@ -227,7 +235,8 @@ def load_store() -> LayoutStore:
             layouts[DEFAULT_LAYOUT_NAME] = parsed
             active = DEFAULT_LAYOUT_NAME
 
-    store = LayoutStore(layouts=layouts, active=active)
+    aspect = str(data.get("aspect_ratio") or DEFAULT_ASPECT_RATIO)
+    store = LayoutStore(layouts=layouts, active=active, aspect_ratio=aspect)
     store.ensure_active()
     return store
 
@@ -240,6 +249,7 @@ def save_store(store: LayoutStore, registry: ElementRegistry) -> None:
     data = {
         "version": SCHEMA_VERSION,
         "active": store.active,
+        "aspect_ratio": store.aspect_ratio,
         "layouts": {
             name: [_placed_to_dict(p) for p in items]
             for name, items in store.layouts.items()
