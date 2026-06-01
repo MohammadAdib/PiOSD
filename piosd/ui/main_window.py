@@ -65,7 +65,7 @@ class ConfiguratorWindow(QMainWindow):
         self.canvas.cellClicked.connect(self._on_cell_clicked)
 
         # Status-bar actions.
-        self.status_bar.launch_btn.clicked.connect(self._open_fullscreen)
+        self.status_bar.launch_btn.clicked.connect(self.open_fullscreen)
         self.status_bar.layout_selector.layoutSwitched.connect(self._switch_layout)
         self.status_bar.layout_selector.layoutCreated.connect(self._create_layout)
         self.status_bar.layout_selector.layoutRenamed.connect(self._rename_layout)
@@ -73,6 +73,9 @@ class ConfiguratorWindow(QMainWindow):
         self.status_bar.layout_selector.importRequested.connect(self._import_layout)
         self.status_bar.layout_selector.exportRequested.connect(self._export_layout)
         self.status_bar.aspect_selector.aspectChanged.connect(self._on_aspect_changed)
+        self.status_bar.launch_on_startup_check.toggled.connect(
+            self._on_launch_on_startup_toggled
+        )
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.timeout.connect(self.canvas.refresh_values)
@@ -98,12 +101,20 @@ class ConfiguratorWindow(QMainWindow):
         self.store = load_store()
         self.canvas.set_aspect_ratio(self.store.aspect_ratio)
         self.status_bar.aspect_selector.set_current(self.store.aspect_ratio)
+        check = self.status_bar.launch_on_startup_check
+        check.blockSignals(True)
+        check.setChecked(self.store.launch_osd_on_startup)
+        check.blockSignals(False)
         self._refresh_layout_selector()
         self._render_active_layout()
 
     def _on_aspect_changed(self, ratio: str) -> None:
         self.store.aspect_ratio = ratio
         self.canvas.set_aspect_ratio(ratio)
+        save_store(self.store, self.ctx.registry)
+
+    def _on_launch_on_startup_toggled(self, enabled: bool) -> None:
+        self.store.launch_osd_on_startup = bool(enabled)
         save_store(self.store, self.ctx.registry)
 
     def _render_active_layout(self) -> None:
@@ -259,7 +270,10 @@ class ConfiguratorWindow(QMainWindow):
             )
 
     # ----- fullscreen ------------------------------------------------
-    def _open_fullscreen(self) -> None:
+    def open_fullscreen(self) -> None:
+        """Open Screen B. Safe to call before this window has been shown — in
+        that case ``_on_fullscreen_closed`` will reveal Screen A when the
+        overlay exits, which is exactly the "launch on startup" behaviour."""
         if self._fullscreen is not None:
             return
         try:

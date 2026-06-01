@@ -32,6 +32,9 @@ class LayoutStore:
     # Video aspect ratio is a global app setting, not per-layout. Persisted
     # at the top level of the config file.
     aspect_ratio: str = DEFAULT_ASPECT_RATIO
+    # When true, the app starts directly into Screen B (fullscreen OSD) and
+    # only reveals Screen A (configurator) after the overlay is closed.
+    launch_osd_on_startup: bool = False
 
     def ensure_active(self) -> None:
         if not self.layouts:
@@ -255,7 +258,11 @@ def load_store() -> LayoutStore:
             active = DEFAULT_LAYOUT_NAME
 
     aspect = str(data.get("aspect_ratio") or DEFAULT_ASPECT_RATIO)
-    store = LayoutStore(layouts=layouts, active=active, aspect_ratio=aspect)
+    launch_on_start = bool(data.get("launch_osd_on_startup", False))
+    store = LayoutStore(
+        layouts=layouts, active=active, aspect_ratio=aspect,
+        launch_osd_on_startup=launch_on_start,
+    )
     store.ensure_active()
     return store
 
@@ -269,6 +276,7 @@ def save_store(store: LayoutStore, registry: ElementRegistry) -> None:
         "version": SCHEMA_VERSION,
         "active": store.active,
         "aspect_ratio": store.aspect_ratio,
+        "launch_osd_on_startup": store.launch_osd_on_startup,
         "layouts": {
             name: [_placed_to_dict(p) for p in items]
             for name, items in store.layouts.items()

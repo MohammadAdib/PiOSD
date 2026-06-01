@@ -3,6 +3,7 @@ from typing import List
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -193,7 +194,7 @@ class StatusBar(QWidget):
         layout.addSpacing(18)
 
         self.fc_dot = StatusDot()
-        self.fc_label = QLabel("Flight Controller: not found")
+        self.fc_label = QLabel("Mavlink: not found")
         layout.addWidget(self.fc_dot)
         layout.addWidget(self.fc_label)
         layout.addStretch(1)
@@ -204,6 +205,15 @@ class StatusBar(QWidget):
 
         self.layout_selector = LayoutSelector()
         layout.addWidget(self.layout_selector)
+        layout.addSpacing(8)
+
+        self.launch_on_startup_check = QCheckBox("Launch on startup")
+        self.launch_on_startup_check.setCursor(Qt.PointingHandCursor)
+        self.launch_on_startup_check.setStyleSheet(theme.checkbox_qss())
+        self.launch_on_startup_check.setToolTip(
+            "Start the app directly in the OSD overlay on next launch"
+        )
+        layout.addWidget(self.launch_on_startup_check)
         layout.addSpacing(8)
 
         self.launch_btn = QPushButton("Launch OSD")
@@ -217,6 +227,4 @@ class StatusBar(QWidget):
 
     def set_fc(self, on: bool) -> None:
         self.fc_dot.set_connected(on)
-        self.fc_label.setText(
-            "Flight Controller: connected" if on else "Flight Controller: not found"
-        )
+        self.fc_label.setText("Mavlink: connected" if on else "Mavlink: not found")

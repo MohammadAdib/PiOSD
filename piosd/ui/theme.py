@@ -165,6 +165,17 @@ def combo_qss() -> str:
     )
 
 
+def checkbox_qss() -> str:
+    return (
+        f"QCheckBox {{ color:{TEXT_SECONDARY}; font-size:11px; spacing:6px; }}"
+        f"QCheckBox::indicator {{ width:14px; height:14px;"
+        f" border:1px solid {BORDER}; border-radius:3px; background:{CONTROL_BG}; }}"
+        f"QCheckBox::indicator:hover {{ border-color:{ACCENT_HOVER}; }}"
+        f"QCheckBox::indicator:checked {{ background:{ACCENT};"
+        f" border:1px solid {ACCENT}; }}"
+    )
+
+
 def tool_button_qss() -> str:
     return (
         f"QToolButton {{ background:{CONTROL_BG}; color:{TEXT_PRIMARY};"

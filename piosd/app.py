@@ -40,7 +40,12 @@ def main() -> int:
     ctx.start()
 
     window = ConfiguratorWindow(ctx)
-    window.show()
+    if window.store.launch_osd_on_startup:
+        # Start directly in Screen B. The fullscreen overlay's close handler
+        # calls window.show(), so Screen A appears when the user exits the OSD.
+        window.open_fullscreen()
+    else:
+        window.show()
 
     try:
         rc = app.exec()
