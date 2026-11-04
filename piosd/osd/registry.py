@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Optional
 
+from ..script_runner import ARTIFICIAL_HORIZON_SCRIPT
+
 
 # ---- Icon resolution ----------------------------------------------
 ICONS_DIR = Path(__file__).resolve().parent.parent / "icons"
@@ -62,6 +64,10 @@ class OsdElementType:
     width: int = 4   # grid cells (40 cols total)
     height: int = 3  # grid cells (30 rows total)
     icon: Optional[str] = None     # "builtin:NAME" or absolute file path
+    # Bundled add-on scripts: when set, picking this preset switches the dialog
+    # into script mode and prefills the editor with this source. The other
+    # fields above are ignored except for width/height (the default footprint).
+    script: Optional[str] = None
 
 
 @dataclass
@@ -83,6 +89,10 @@ class PlacedElement:
     icon: Optional[str] = None        # "builtin:NAME" or absolute file path
     x: int = 0
     y: int = 0
+    # User-authored Python script. When set, the regular title/icon/value
+    # render path is bypassed and ScriptRunner draws the element instead.
+    # See piosd/script_runner.py for the contract (TELEMETRY_FIELDS + render).
+    script: Optional[str] = None
 
     @staticmethod
     def new(**kwargs) -> "PlacedElement":
@@ -118,6 +128,11 @@ BUILT_IN_TYPES: List[OsdElementType] = [
     OsdElementType("throttle",          "Throttle",  "throttle",          "%",   "{value:.2f}", 4, 3, icon="builtin:throttle"),
     OsdElementType("roll",              "Roll",      "roll",              "deg", "{value:.2f}", 4, 3, icon="builtin:roll"),
     OsdElementType("pitch",             "Pitch",     "pitch",             "deg", "{value:.2f}", 4, 3, icon="builtin:pitch"),
+    # ---- bundled scripted add-ons ----
+    OsdElementType(
+        "artificial_horizon", "Artificial Horizon", "", "", "",
+        15, 15, icon=None, script=ARTIFICIAL_HORIZON_SCRIPT,
+    ),
 ]
 
 

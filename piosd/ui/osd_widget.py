@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..osd.registry import PlacedElement, resolve_icon_path
+from ..script_runner import ScriptRunner
 from ..telemetry import TelemetryStore
 from . import theme
 
@@ -324,6 +325,16 @@ class OsdElementWidget(QFrame):
         # backdrop for contrast and leaves outline width at 0.
         self._overlay_outline_width = 3 if not draggable else 0
 
+        # Script mode: when placed.script is set the label/icon stack is hidden
+        # and paintEvent runs the user's render() instead.
+        self._script_runner: Optional[ScriptRunner] = None
+        self._script_values: dict = {}
+        if placed.script:
+            self._script_runner = ScriptRunner(placed.script)
+            self.title_label.hide()
+            self.icon_label.hide()
+            self.value_label.hide()
+
         self.apply_style()
         self.refresh()
 
@@ -397,6 +408,14 @@ class OsdElementWidget(QFrame):
     def apply_style(self) -> None:
         """Recompute label colours, alignment, fonts, icon tint, title
         visibility from ``self.placed``."""
+        if self._script_runner is not None:
+            # Script mode owns the entire interior — keep all labels hidden
+            # and trigger a repaint.
+            self.title_label.hide()
+            self.icon_label.hide()
+            self.value_label.hide()
+            self.update()
+            return
         align_map = {
             "left": Qt.AlignLeft | Qt.AlignVCenter,
             "center": Qt.AlignCenter,
@@ -492,9 +511,41 @@ class OsdElementWidget(QFrame):
 
     # ----- data ------------------------------------------------------
     def refresh(self) -> None:
+        if self._script_runner is not None:
+            # Pre-fetch only the fields the script declared so render() can be
+            # a pure function of (size, values).
+            self._script_values = {
+                f: self.telemetry.get(f, None) for f in self._script_runner.fields()
+            }
+            self.update()
+            return
         val = self.telemetry.get(self.placed.field, None)
         value_str = "--" if val is None else self.placed.render(val)
         self.value_label.setText(self._build_value_html(value_str))
+
+    # ----- script mode: custom paint --------------------------------
+    def paintEvent(self, e) -> None:  # noqa: N802
+        super().paintEvent(e)
+        if self._script_runner is None:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
+        p.setClipRect(self.rect())
+        err = self._script_runner.render(
+            p, self.width(), self.height(), self._script_values
+        )
+        p.end()
+        if err is not None:
+            ep = QPainter(self)
+            ep.setPen(QColor("#FF5A5F"))
+            f = QFont()
+            f.setPixelSize(max(9, min(11, self.height() // 6)))
+            ep.setFont(f)
+            ep.drawText(self.rect().adjusted(4, 2, -4, -2),
+                        Qt.AlignTop | Qt.AlignLeft | Qt.TextWordWrap,
+                        err)
+            ep.end()
 
     def _build_value_html(self, value_str: str) -> str:
         """Compose the value + unit as a single rich-text string so they sit

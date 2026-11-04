@@ -2,7 +2,7 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QRect, Qt
+from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QColorDialog,
@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
@@ -31,9 +33,13 @@ from ..osd.registry import (
     builtin_icon_path,
     resolve_icon_path,
 )
+from ..script_runner import DEFAULT_SCRIPT, ScriptRunner
 from ..telemetry import TelemetryStore
 from . import theme
 from .osd_widget import TITLE_PCT_OF_CELL, VALUE_PCT_OF_CELL, _tinted_pixmap
+
+
+SCRIPT_PRESET_ID = "__script__"
 
 
 # Canvas cells get their aspect from the chosen video aspect ratio:
@@ -85,6 +91,10 @@ class ElementPreviewPane(QFrame):
         self._title_px = 8
         self._value_px = 11
 
+        # Script-mode state (populated when the dialog is in Script preset).
+        self._script_runner: Optional[ScriptRunner] = None
+        self._script_values: dict = {}
+
     # ----- geometry --------------------------------------------------
     def _grid_dims(self):
         """Returns (cols, rows) for the focused grid: element footprint plus
@@ -129,7 +139,27 @@ class ElementPreviewPane(QFrame):
     def set_placed(self, placed: PlacedElement) -> None:
         # If only the icon string changed, refresh the cached raw pixmap.
         prior_icon = self._placed.icon if self._placed is not None else None
+        prior_script = self._placed.script if self._placed is not None else None
         self._placed = placed
+
+        if placed.script:
+            # Script mode: hide all the floating labels, recompile if the
+            # source changed, and pre-fetch the requested telemetry values.
+            self.title_label.hide()
+            self.icon_label.hide()
+            self.value_label.hide()
+            if placed.script != prior_script or self._script_runner is None:
+                self._script_runner = ScriptRunner(placed.script)
+            self._script_values = {
+                f: self.telemetry.get(f, None)
+                for f in (self._script_runner.fields() if self._script_runner else [])
+            }
+            self.update()
+            return
+
+        # Regular (non-script) mode.
+        self._script_runner = None
+        self._script_values = {}
         if placed.icon != prior_icon or self._raw_icon is None:
             self._raw_icon = None
             ip = resolve_icon_path(placed.icon)
@@ -144,8 +174,16 @@ class ElementPreviewPane(QFrame):
 
     def refresh_value(self) -> None:
         """Re-read the telemetry value without rebuilding fonts/positions."""
-        if self._placed is not None:
-            self._refresh_value_text()
+        if self._placed is None:
+            return
+        if self._script_runner is not None:
+            self._script_values = {
+                f: self.telemetry.get(f, None)
+                for f in self._script_runner.fields()
+            }
+            self.update()
+            return
+        self._refresh_value_text()
 
     def _refresh_value_text(self) -> None:
         if self._placed is None:
@@ -316,6 +354,26 @@ class ElementPreviewPane(QFrame):
             p.setPen(dash_pen)
             p.drawRoundedRect(er.adjusted(0, 0, -1, -1), radius, radius)
 
+            # Script mode: run the user's render() inside the element rect.
+            if self._script_runner is not None:
+                p.save()
+                p.setClipRect(er)
+                p.translate(er.x(), er.y())
+                err = self._script_runner.render(
+                    p, er.width(), er.height(), self._script_values
+                )
+                p.restore()
+                if err is not None:
+                    p.setPen(QColor("#FF5A5F"))
+                    f = QFont()
+                    f.setPixelSize(11)
+                    p.setFont(f)
+                    p.drawText(
+                        er.adjusted(4, 2, -4, -2),
+                        Qt.AlignTop | Qt.AlignLeft | Qt.TextWordWrap,
+                        err,
+                    )
+
     def resizeEvent(self, e) -> None:  # noqa: N802
         super().resizeEvent(e)
         self._relayout_element()
@@ -362,6 +420,8 @@ class CustomElementDialog(QDialog):
             self.preset.addItem("(blank)", None)
             for et in registry.all():
                 self.preset.addItem(et.name, et.type_id)
+            self.preset.insertSeparator(self.preset.count())
+            self.preset.addItem("Script…", SCRIPT_PRESET_ID)
             form.addRow("Preset:", self.preset)
 
         self.name = QLineEdit("My Element")
@@ -450,6 +510,63 @@ class CustomElementDialog(QDialog):
         form.addRow("Color:", color_widget)
         form.addRow("Font scale:", self.scale)
         form.addRow("Alignment:", self.alignment)
+
+        # Script editor (only visible when "Script" preset is selected, or
+        # when editing an existing script element). Width/Height stay visible
+        # alongside; everything else hides.
+        self._script_widget = QWidget()
+        script_layout = QVBoxLayout(self._script_widget)
+        script_layout.setContentsMargins(0, 0, 0, 0)
+        script_layout.setSpacing(4)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        load_btn = QPushButton("Load from file…")
+        load_btn.clicked.connect(self._load_script_file)
+        top_row.addWidget(load_btn)
+        top_row.addStretch(1)
+        warn = QLabel("scripts run with full app permissions")
+        warn.setStyleSheet(theme.muted_label_qss() + " font-size:10px;")
+        top_row.addWidget(warn)
+        script_layout.addLayout(top_row)
+
+        self.script_edit = QPlainTextEdit()
+        mono = QFont("Consolas")
+        mono.setStyleHint(QFont.Monospace)
+        mono.setPixelSize(12)
+        self.script_edit.setFont(mono)
+        self.script_edit.setTabChangesFocus(False)
+        self.script_edit.setStyleSheet(
+            f"QPlainTextEdit {{ background:{theme.CONTROL_BG};"
+            f" color:{theme.TEXT_PRIMARY}; border:1px solid {theme.BORDER};"
+            f" border-radius:3px; padding:4px; }}"
+        )
+        self.script_edit.setPlainText(DEFAULT_SCRIPT)
+        script_layout.addWidget(self.script_edit, 1)
+
+        self.script_status = QLabel("")
+        self.script_status.setWordWrap(True)
+        self.script_status.setStyleSheet(theme.muted_label_qss() + " font-size:10px;")
+        script_layout.addWidget(self.script_status)
+
+        form.addRow("Script:", self._script_widget)
+
+        # Row visibility map: True when in script mode, False otherwise.
+        self._regular_rows = [
+            self.name, self.field, self.fmt, self.unit,
+            icon_widget, color_widget, self.scale, self.alignment,
+        ]
+        self._form = form
+        self._script_mode = False
+        self._set_script_mode(False)
+
+        # Debounce textChanged → preview so a fast typist doesn't recompile
+        # the script on every keystroke. Single shared timer.
+        self._script_debounce = QTimer(self)
+        self._script_debounce.setSingleShot(True)
+        self._script_debounce.setInterval(150)
+        self._script_debounce.timeout.connect(self._refresh_preview)
+        self.script_edit.textChanged.connect(self._script_debounce.start)
 
         body.addWidget(form_widget, 1)
 
@@ -559,17 +676,73 @@ class CustomElementDialog(QDialog):
             # Built-in name we don't have any more — fall back to (none).
             self.icon_combo.setCurrentIndex(0)
 
+    # ----- mode toggle (regular vs script) ---------------------------
+    def _set_row_visible(self, field_widget: QWidget, visible: bool) -> None:
+        label = self._form.labelForField(field_widget)
+        if label is not None:
+            label.setVisible(visible)
+        field_widget.setVisible(visible)
+
+    def _set_script_mode(self, on: bool) -> None:
+        """Show the script editor + Width/Height; hide every other row (or
+        vice versa). Width/Height stay visible in both modes."""
+        self._script_mode = on
+        for w in self._regular_rows:
+            self._set_row_visible(w, not on)
+        self._set_row_visible(self._script_widget, on)
+
+    def _load_script_file(self) -> None:
+        path_str, _ = QFileDialog.getOpenFileName(
+            self, "Load script", "", "Python (*.py);;All files (*.*)"
+        )
+        if not path_str:
+            return
+        try:
+            text = Path(path_str).read_text(encoding="utf-8")
+        except Exception as exc:
+            QMessageBox.warning(self, "Load failed",
+                                f"Couldn't read script:\n\n{exc}")
+            return
+        self.script_edit.setPlainText(text)
+
     # ----- preset application ----------------------------------------
     def _apply_preset(self, idx: int) -> None:
         if self.preset is None:
             return
         type_id = self.preset.itemData(idx)
+        if type_id == SCRIPT_PRESET_ID:
+            self._set_script_mode(True)
+            if not self.script_edit.toPlainText().strip():
+                self.script_edit.setPlainText(DEFAULT_SCRIPT)
+            self._refresh_preview()
+            return
         if type_id is None:
+            self._set_script_mode(False)
             self._refresh_preview()
             return
         et = self.registry.get(type_id)
         if et is None:
             return
+        # Scripted preset (e.g., Artificial Horizon): flip into script mode,
+        # load the bundled source, and respect its default footprint.
+        if et.script:
+            self._set_script_mode(True)
+            self.script_edit.blockSignals(True)
+            try:
+                self.script_edit.setPlainText(et.script)
+            finally:
+                self.script_edit.blockSignals(False)
+            self.width.blockSignals(True)
+            self.height.blockSignals(True)
+            try:
+                self.width.setValue(et.width)
+                self.height.setValue(et.height)
+            finally:
+                self.width.blockSignals(False)
+                self.height.blockSignals(False)
+            self._refresh_preview()
+            return
+        self._set_script_mode(False)
         widgets = (self.name, self.field, self.fmt, self.unit,
                    self.width, self.height, self.icon_combo)
         for w in widgets:
@@ -593,6 +766,24 @@ class CustomElementDialog(QDialog):
 
     # ----- edit mode: pre-populate from existing placed --------------
     def _load_from_placed(self, placed: PlacedElement) -> None:
+        if placed.script:
+            self._set_script_mode(True)
+            self.script_edit.blockSignals(True)
+            try:
+                self.script_edit.setPlainText(placed.script)
+            finally:
+                self.script_edit.blockSignals(False)
+            # Width/Height still apply in script mode.
+            self.width.blockSignals(True)
+            self.height.blockSignals(True)
+            try:
+                self.width.setValue(placed.width)
+                self.height.setValue(placed.height)
+            finally:
+                self.width.blockSignals(False)
+                self.height.blockSignals(False)
+            self._refresh_preview()
+            return
         widgets = (
             self.name, self.field, self.fmt, self.unit,
             self.width, self.height, self.scale, self.alignment,
@@ -625,9 +816,47 @@ class CustomElementDialog(QDialog):
 
     # ----- preview ----------------------------------------------------
     def _refresh_preview(self) -> None:
-        self.preview.set_placed(self._build_placed("__preview__"))
+        placed = self._build_placed("__preview__")
+        self.preview.set_placed(placed)
+        # Reflect compile/runtime status on the script editor's status line so
+        # the user sees errors immediately as they type.
+        if placed.script:
+            runner = self.preview._script_runner
+            if runner is None:
+                self.script_status.setText("")
+                self.script_status.setStyleSheet(
+                    theme.muted_label_qss() + " font-size:10px;"
+                )
+            elif runner.error:
+                self.script_status.setText(runner.error.splitlines()[0])
+                self.script_status.setStyleSheet(
+                    f"color:{theme.STATUS_BAD}; font-size:10px;"
+                )
+            else:
+                fields_str = ", ".join(runner.fields()) or "(no fields)"
+                self.script_status.setText(f"Script OK — fields: {fields_str}")
+                self.script_status.setStyleSheet(
+                    f"color:{theme.STATUS_OK}; font-size:10px;"
+                )
 
     def _build_placed(self, instance_id: str) -> PlacedElement:
+        if self._script_mode:
+            return PlacedElement(
+                instance_id=instance_id,
+                name="",
+                field="",
+                fmt="",
+                unit="",
+                width=int(self.width.value()),
+                height=int(self.height.value()),
+                color=None,
+                scale=1.0,
+                alignment="center",
+                icon=None,
+                x=0,
+                y=0,
+                script=self.script_edit.toPlainText(),
+            )
         return PlacedElement(
             instance_id=instance_id,
             # name is .strip()'d intentionally: a blank title turns into "" and
@@ -644,6 +873,7 @@ class CustomElementDialog(QDialog):
             icon=self.icon_combo.currentData(),
             x=0,
             y=0,
+            script=None,
         )
 
     # ----- result -----------------------------------------------------

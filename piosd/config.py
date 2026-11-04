@@ -55,7 +55,7 @@ class LayoutStore:
 # ----- serialisation ------------------------------------------------
 _PLACED_FIELDS = (
     "instance_id", "name", "field", "fmt", "unit", "width", "height",
-    "color", "scale", "alignment", "icon", "x", "y",
+    "color", "scale", "alignment", "icon", "x", "y", "script",
 )
 
 
@@ -66,6 +66,7 @@ def _placed_to_dict(p: PlacedElement) -> dict:
 def _placed_from_dict_v3(d: dict) -> Optional[PlacedElement]:
     """Build a PlacedElement from a V3 entry. Returns None on malformed input."""
     try:
+        script_val = d.get("script")
         return PlacedElement(
             instance_id=str(d["instance_id"]),
             name=str(d.get("name", "Custom")),
@@ -80,6 +81,7 @@ def _placed_from_dict_v3(d: dict) -> Optional[PlacedElement]:
             icon=d.get("icon"),
             x=int(d.get("x", 0)),
             y=int(d.get("y", 0)),
+            script=str(script_val) if script_val else None,
         )
     except Exception:
         return None
